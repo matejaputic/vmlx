@@ -335,11 +335,10 @@ class MiniMaxM3ToolParser(ToolParser):
                     "MiniMax-M3 tool parser debug: request_id=%s route=%s parser=minimax_m3 candidate=%s name=%s raw=%s args=%s warnings=%s",
                     request_id or "<unknown>", route or "<unknown>", idx, name, _truncate(raw_body), _truncate(json.dumps(args, ensure_ascii=False)), warnings,
                 )
-            else:
-                logger.info(
-                    "MiniMax-M3 tool parser: request_id=%s route=%s parser=minimax_m3 candidate=%s name=%s args_keys=%s warnings=%s warning_summaries=%s",
-                    request_id or "<unknown>", route or "<unknown>", idx, name, sorted(args.keys()) if isinstance(args, dict) else type(args).__name__, len(warnings), warnings[:5],
-                )
+            logger.info(
+                "MiniMax-M3 tool parser: request_id=%s route=%s parser=minimax_m3 candidate=%s name=%s args_keys=%s warnings=%s warning_summaries=%s",
+                request_id or "<unknown>", route or "<unknown>", idx, name, sorted(args.keys()) if isinstance(args, dict) else type(args).__name__, len(warnings), warnings[:5],
+            )
             calls.append(
                 {
                     "id": generate_tool_id(),

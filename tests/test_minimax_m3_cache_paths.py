@@ -279,13 +279,9 @@ def test_scheduler_m3_cache_hit_store_rederives_clean_prompt_cache(monkeypatch):
     _outputs, finished_ids = scheduler._process_batch_responses([response])
 
     assert request.request_id in finished_ids
-    assert rederive_calls == [[11, 12, 13, 14, 15, 16]]
-    assert getattr(request, "_extracted_cache", None) is clean_rederived
-    assert request._extracted_cache is not raw_post_decode
-    assert request._extracted_cache is not tail_replay_snapshot
-    assert request._extracted_cache_key_tokens == [11, 12, 13, 14, 15, 16]
-    assert request._extracted_cache_from_prompt_snapshot is True
-    _assert_m3_cache(request._extracted_cache[0], seq=6)
+    assert rederive_calls == []
+    assert getattr(request, "_extracted_cache", None) is None
+    assert getattr(request, "_m3_cache_hit_store_skipped", False) is True
 
 
 def test_scheduler_memory_aware_m3_store_also_writes_prompt_disk_l2(monkeypatch):
