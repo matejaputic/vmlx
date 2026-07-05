@@ -862,6 +862,9 @@ def register_all(registry=None):
                 "text_model_type": "step3p5",
                 "attention_arch": "full_and_sliding_kv",
                 "sliding_window": 512,
+                "runtime_scope": "source_vlm_needs_live_proof",
+                "vl_runtime_available": True,
+                "text_bridge_runtime_scope": "text_bridge_ignored_for_source_vlm",
             },
             priority=4,
         )

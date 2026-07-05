@@ -1935,11 +1935,12 @@ class TestModelConfigComprehensiveChecks:
         "mistral",
         "gemma4",
         "minimax_m2",
+        "minimax_m3",
         "think_xml",
     }
     VALID_TOOL_PARSERS = {
         None, "qwen", "llama", "mistral", "deepseek", "hermes",
-        "granite", "glm47", "step3p5", "nemotron", "minimax", "kimi",
+        "granite", "glm47", "step3p5", "nemotron", "minimax", "minimax_m3", "kimi",
         "dsml", "zaya_xml", "xml_function",
         # Gemma family: commit 3294a2da added `gemma3` for Google's
         # documented ``` ```tool_code\\nname(k=v)\\n``` ``` format, and
