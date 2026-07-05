@@ -25,6 +25,12 @@ SPECIAL_TOKENS_PATTERN = re.compile(
     # Gemma 4 channel/turn tokens — strip channel headers like
     # "<|channel>default\n<channel|>" that leak into output when reasoning is off
     r"<\|channel>[^\n]*\n<channel\|>|<\|channel>|<channel\|>|<turn\|>|<\|turn>"
+    # MiniMax-M3 namespace separator token — the M3 chat template prefixes this
+    # before every XML element in native tool calls. It must never reach the
+    # client as visible text; the tool parser strips it during parsing, but as a
+    # safety net (split-across-delta edge cases, raw-view clients) strip it
+    # from streaming deltas too.
+    r"|\]<\]minimax\[>\["
 )
 
 

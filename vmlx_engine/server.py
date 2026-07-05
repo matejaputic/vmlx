@@ -2896,6 +2896,8 @@ _TOOL_CALL_MARKERS = [
     "[TOOL_CALLS]",
     "<function",
     "<function=",
+    "<invoke",  # MiniMax-M3 native tool-call element (tag-named-parameter XML)
+    "]<]minimax[>[",  # MiniMax-M3 namespace separator token prefixed before every element
     "<minimax:tool_call>",
     "[Calling tool:",
     "<|recipient|>",
@@ -3055,17 +3057,151 @@ def _parser_routes_tools_via_reasoning_channel(request_parser, harmony_active: b
     return "gptoss" in name or "gpt_oss" in name or "harmony" in name
 
 
-def _has_tool_marker_or_partial_suffix(text: str) -> bool:
-    """Return True for full native tool markers or a marker split at stream tail."""
+# Minimum length for a partial tool-marker prefix to trigger buffering.
+# A single ``<`` (n=1) or 2-char fragment (e.g. ``<t``) is ordinary prose /
+# HTML (``<ttl>``, ``<td>``, ``a < b``) and must NOT trigger tool-call
+# buffering, or the server emits a phantom empty ``tool_calls`` START delta
+# (name="", arguments="") that clients like pi turn into a bogus
+# "Tool  not found" tool call after an otherwise-good text answer.
+# 3 chars is the smallest prefix distinctive enough to indicate a real
+# split-across-chunk tool marker (``<to``, ``<fu``, ``<in``, ``<｜D``).
+_TOOL_MARKER_PARTIAL_MIN_LEN = 3
+
+
+def _has_full_tool_marker(text: str) -> bool:
+    """Return True when a COMPLETE tool marker appears anywhere in ``text``."""
     if not text:
         return False
     for marker in _TOOL_CALL_MARKERS:
         if marker in text:
             return True
+    return False
+
+
+_STREAM_INVOKE_NAME_RE = re.compile(
+    r"""<invoke\s+name\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>\"']+))""",
+    re.DOTALL,
+)
+_STREAM_FUNCTION_NAME_RE = re.compile(
+    r"""<function\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>\"']+))""",
+    re.DOTALL,
+)
+
+
+def _streaming_tool_start_name(text: str) -> str | None:
+    """Best-effort tool name for an OpenAI streaming START delta.
+
+    Older code emitted ``name=\"\"`` as soon as native tool markup was seen and
+    sent the real name only in the final data delta. Some clients/renderers keep
+    the first observed name for display, so they showed raw JSON arguments (or a
+    blank tool name) even though the final parsed call was correct. Delay START
+    until a name is visible, and include it in that first delta.
+    """
+    if not text:
+        return None
+    cleaned = text.replace("]<]minimax[>[", "")
+    for rx in (_STREAM_INVOKE_NAME_RE, _STREAM_FUNCTION_NAME_RE):
+        m = rx.search(cleaned)
+        if m:
+            name = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            if name:
+                return name
+    # Harmony/GPT-OSS style: to=<name> code{...}
+    m = re.search(r"\bto=([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+code\{", cleaned)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _has_partial_tool_marker_suffix(text: str) -> bool:
+    """Return True when ``text`` ends with a partial tool-marker prefix (a
+    marker split at the streaming tail). Only prefixes at least
+    ``_TOOL_MARKER_PARTIAL_MIN_LEN`` chars long count, so ordinary prose
+    angle-bracket fragments do not trigger buffering."""
+    if not text:
+        return False
     for marker in _TOOL_CALL_MARKERS:
         max_prefix = min(len(marker) - 1, len(text))
-        for n in range(max_prefix, 0, -1):
+        for n in range(max_prefix, _TOOL_MARKER_PARTIAL_MIN_LEN - 1, -1):
             if text.endswith(marker[:n]):
+                return True
+    return False
+
+
+def _has_tool_marker_or_partial_suffix(text: str) -> bool:
+    """Return True for full native tool markers or a marker split at stream tail."""
+    return _has_full_tool_marker(text) or _has_partial_tool_marker_suffix(text)
+
+
+_MINIMAX_M3_TOOL_CALL_MARKERS = (
+    "<tool_call",
+    "<tool_calls>",
+    "<tool_call>",
+    "<invoke",
+    "<minimax:tool_call>",
+)
+
+
+def _minimax_m3_marker_prefix_at_line_tail(text: str, prefix: str) -> bool:
+    """True when a partial M3 tool marker is being emitted at XML line start."""
+    if not text.endswith(prefix):
+        return False
+    before = text[: -len(prefix)]
+    if not before:
+        return True
+    line_start = before.rfind("\n") + 1
+    return before[line_start:].strip() == ""
+
+
+def _minimax_m3_marker_at_xml_line_start(text: str, marker: str) -> bool:
+    """True when a complete M3 XML tool marker appears at line start."""
+    start = 0
+    while True:
+        idx = text.find(marker, start)
+        if idx < 0:
+            return False
+        before = text[:idx]
+        line_start = before.rfind("\n") + 1
+        if before[line_start:].strip() == "":
+            return True
+        start = idx + 1
+
+
+def _has_minimax_m3_tool_marker_or_partial_suffix(text: str) -> bool:
+    """MiniMax-M3 tool streaming marker check with fewer prose/code false positives.
+
+    MiniMax-M3 uses XML-ish ``<tool_call>`` / ``<invoke ...>`` tool markup.
+    Partial-marker buffering is intentionally restricted to markers that start
+    a fresh XML-ish line. Otherwise ordinary generated prose/code containing a
+    trailing fragment such as ``<to`` can put the stream into tool buffering
+    until generation finishes, which looks like a client-side stall.
+    """
+    if not text:
+        return False
+    # A real M3 tool call always contains an invoke tag with a tool name.
+    # Do not buffer merely because normal prose/code mentions template marker
+    # strings such as `<tool_call` or the MiniMax namespace token; those were
+    # causing indefinite visible-output stalls while the GPU kept decoding.
+    if re.search(r"<invoke\s+name\s*=", text):
+        return True
+    for marker in _MINIMAX_M3_TOOL_CALL_MARKERS:
+        max_prefix = min(len(marker) - 1, len(text))
+        for n in range(max_prefix, _TOOL_MARKER_PARTIAL_MIN_LEN - 1, -1):
+            if _minimax_m3_marker_prefix_at_line_tail(text, marker[:n]):
+                return True
+    return False
+
+
+def _minimax_m3_text_ends_with_tool_marker(text: str) -> bool:
+    """Tail-only M3 marker check for reasoning-channel tool calls."""
+    if not text:
+        return False
+    for marker in _MINIMAX_M3_TOOL_CALL_MARKERS:
+        if text.endswith(marker):
+            return True
+        max_prefix = min(len(marker) - 1, len(text))
+        for n in range(max_prefix, _TOOL_MARKER_PARTIAL_MIN_LEN - 1, -1):
+            if _minimax_m3_marker_prefix_at_line_tail(text, marker[:n]):
                 return True
     return False
 
@@ -3084,7 +3220,7 @@ def _text_ends_with_tool_marker(text: str) -> bool:
         if text.endswith(marker):
             return True
         max_prefix = min(len(marker) - 1, len(text))
-        for n in range(max_prefix, 0, -1):
+        for n in range(max_prefix, _TOOL_MARKER_PARTIAL_MIN_LEN - 1, -1):
             if text.endswith(marker[:n]):
                 return True
     return False
@@ -3373,6 +3509,24 @@ def _template_completes_thinking(tokenizer, model_name: str) -> bool:
 _enable_auto_tool_choice: bool = False
 _tool_call_parser: str | None = None  # Parser name: auto, mistral, qwen, llama, hermes
 _tool_call_parser_disabled_explicitly: bool = False
+
+
+def _server_tool_parser_configured() -> bool:
+    """True when the server was started with ``--enable-auto-tool-choice`` and a
+    tool-call parser is configured (not explicitly disabled).
+
+    When True, streaming must still buffer + parse native tool calls even for
+    requests that carry *no* tools — matching the non-streaming path
+    (``_parse_tool_calls_with_parser`` always uses the configured parser).
+    Without this, a model that emits native tool calls unprompted (e.g.
+    MiniMax-M3's built-in ``<invoke>`` clarification calls) leaks raw XML
+    (including the ``]<]minimax[>[`` namespace token) to the client as
+    content/reasoning instead of being parsed into ``tool_calls`` deltas.
+    The parsed call is then filtered against the request's tool schema; if the
+    name is unknown the client sees a proper ``tool_calls`` delta (and can
+    report "tool not found") rather than raw markup text.
+    """
+    return bool(_tool_call_parser) and not _tool_call_parser_disabled_explicitly
 
 # reasoning_effort → token budget mapping (mirrors OpenAI o-series behavior).
 # DSV4-Flash adds a "max" effort tier beyond OpenAI's low/medium/high
@@ -4267,6 +4421,12 @@ def get_engine() -> BaseEngine:
 _TOOL_CALL_DROP_DIAGNOSTICS: contextvars.ContextVar[list[str] | None] = (
     contextvars.ContextVar("vmlx_tool_call_drop_diagnostics", default=None)
 )
+_TOOL_CALL_PARSE_REQUEST_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "vmlx_tool_call_parse_request_id", default=None
+)
+_TOOL_CALL_PARSE_ROUTE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "vmlx_tool_call_parse_route", default=None
+)
 
 
 def _begin_tool_call_drop_capture() -> None:
@@ -4691,12 +4851,56 @@ def _parse_tool_calls_with_parser(
         parser_request = None
         effective_tools = _effective_tools_for_tool_parsing(request)
         if request and effective_tools:
+            parser_tools = convert_tools_for_template(effective_tools)
             parser_request = {
-                "tools": convert_tools_for_template(effective_tools),
+                "tools": parser_tools,
                 "model_path": (
                     _model_path or _model_name or getattr(request, "model", None)
                 ),
+                "request_id": _TOOL_CALL_PARSE_REQUEST_ID.get(),
+                "route": _TOOL_CALL_PARSE_ROUTE.get(),
+                "parser_name": active_parser,
             }
+        else:
+            parser_tools = []
+            parser_request = {
+                "tools": [],
+                "model_path": (
+                    _model_path or _model_name or getattr(request, "model", None)
+                    if request is not None
+                    else (_model_path or _model_name)
+                ),
+                "request_id": _TOOL_CALL_PARSE_REQUEST_ID.get(),
+                "route": _TOOL_CALL_PARSE_ROUTE.get(),
+                "parser_name": active_parser,
+            }
+        _parser_tool_names: list[str] = []
+        try:
+            for _tool in parser_tools or []:
+                _fn = _tool.get("function") if isinstance(_tool, dict) else None
+                _name = _fn.get("name") if isinstance(_fn, dict) else None
+                if isinstance(_name, str):
+                    _parser_tool_names.append(_name)
+        except Exception:
+            _parser_tool_names = []
+        _marker_positions = [m.start() for m in re.finditer(r"<tool_call>|<invoke", output_text or "")]
+        logger.info(
+            "Tool parser invocation: request_id=%s route=%s parser=%s raw_len=%s tools=%s markers=%s",
+            _TOOL_CALL_PARSE_REQUEST_ID.get() or "<unknown>",
+            _TOOL_CALL_PARSE_ROUTE.get() or "<unknown>",
+            active_parser,
+            len(output_text or ""),
+            sorted(_parser_tool_names),
+            _marker_positions[:10],
+        )
+        if os.environ.get("VMLINUX_DEBUG_M3_TOOL_PARSER", "").lower() in {"1", "true", "yes", "on", "debug"}:
+            logger.info(
+                "Tool parser debug raw full: request_id=%s parser=%s raw_len=%s raw=%s",
+                _TOOL_CALL_PARSE_REQUEST_ID.get() or "<unknown>",
+                active_parser,
+                len(output_text or ""),
+                (output_text or "").replace("\n", "\\n"),
+            )
         result = parser_instance.extract_tool_calls(output_text, request=parser_request)
         if result.tools_called:
             tool_calls = [
@@ -12149,6 +12353,8 @@ async def create_chat_completion(
     start_time = time.perf_counter()
     timeout = request.timeout if request.timeout is not None else _default_timeout
     response_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+    _TOOL_CALL_PARSE_REQUEST_ID.set(response_id)
+    _TOOL_CALL_PARSE_ROUTE.set("/v1/chat/completions")
 
     try:
         output = await _await_chat_with_disconnect_abort(
@@ -14275,6 +14481,8 @@ async def create_response(
     start_time = time.perf_counter()
     timeout = request.timeout if request.timeout is not None else _default_timeout
     response_id = f"resp_{uuid.uuid4().hex[:12]}"
+    _TOOL_CALL_PARSE_REQUEST_ID.set(response_id)
+    _TOOL_CALL_PARSE_ROUTE.set("/v1/responses")
 
     try:
         output = await _await_chat_with_disconnect_abort(
@@ -15015,6 +15223,8 @@ async def stream_chat_completion(
 ) -> AsyncIterator[str]:
     """Stream chat completion with auto-detection of closed connections."""
     response_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+    _TOOL_CALL_PARSE_REQUEST_ID.set(response_id)
+    _TOOL_CALL_PARSE_ROUTE.set("/v1/chat/completions:stream")
 
     # Pass response_id as request_id to engine for unified tracking
     kwargs["request_id"] = response_id
@@ -15193,6 +15403,9 @@ async def stream_chat_completion(
     # the buffer for tool calls and emit them as proper tool_calls chunks.
     tool_call_buffering = False  # Are we currently buffering for tool calls?
     tool_call_buffering_notified = False  # Have we sent the buffering signal?
+    tool_call_buffering_started_at: int | None = None
+    tool_call_buffering_last_log_at = 0
+    tool_call_buffering_trigger = ""
     tool_calls_emitted = False  # Were actual tool calls parsed and emitted?
     # #219 follow-up: the START tool_calls delta emitted at first buffer tick
     # generates its own random id. Cache it here so the final tool_calls data
@@ -15205,7 +15418,13 @@ async def stream_chat_completion(
     # even if server wasn't started with --enable-auto-tool-choice
     _request_has_tools = bool(getattr(request, "tools", None))
     _stream_tools_available = bool(kwargs.get("tools")) or _request_has_tools
-    tool_call_active = _stream_tools_available and not _suppress_tools
+    # When the server was started with --enable-auto-tool-choice and a parser
+    # is configured, buffer/parse native tool calls even for requests that
+    # carry no tools — matches the non-streaming path. Otherwise models that
+    # emit native tool calls unprompted leak raw XML to the client.
+    tool_call_active = (
+        _stream_tools_available or _server_tool_parser_configured()
+    ) and not _suppress_tools
     # Early-stop after a complete tool-call turn (opt-in per tool parser via
     # STREAM_STOPS_AFTER_COMPLETE_CALL). Live-proven need: degraded 2-bit
     # openPangu keeps narrating after <|tool_call_end|> instead of emitting
@@ -15227,7 +15446,7 @@ async def stream_chat_completion(
     ):
         try:
             _requested_output_budget = int(kwargs.get("max_tokens") or 256)
-            m3_reasoning_only_answer_budget = max(32, _requested_output_budget)
+            m3_reasoning_only_answer_budget = _requested_output_budget
             m3_reasoning_only_answer_enabled = True
             _requested_thinking_budget = getattr(request, "max_thinking_tokens", None)
             if _requested_thinking_budget is not None:
@@ -15478,9 +15697,30 @@ async def stream_chat_completion(
                 #   tool formats like "<function=")
                 if tool_call_active and not tool_call_buffering:
                     if delta_msg.content and accumulated_content:
-                        tool_call_buffering = _has_tool_marker_or_partial_suffix(
+                        _generic_content_has_tool_marker = _has_tool_marker_or_partial_suffix(
                             accumulated_content
-                        ) or _content_forms_raw_json_tool_call(accumulated_content)
+                        )
+                        _content_has_tool_marker = (
+                            _has_minimax_m3_tool_marker_or_partial_suffix(
+                                accumulated_content
+                            )
+                            if _is_minimax_m3
+                            else _generic_content_has_tool_marker
+                        )
+                        _content_forms_json_tool = _content_forms_raw_json_tool_call(
+                            accumulated_content
+                        )
+                        tool_call_buffering = (
+                            _content_has_tool_marker or _content_forms_json_tool
+                        )
+                        if tool_call_buffering:
+                            tool_call_buffering_trigger = (
+                                "content:minimax_m3_marker"
+                                if (_is_minimax_m3 and _content_has_tool_marker)
+                                else "content:tool_marker"
+                                if _content_has_tool_marker
+                                else "content:raw_json_tool"
+                            )
                     if not tool_call_buffering and delta_msg.reasoning:
                         _reasoning_tail = (
                             accumulated_reasoning[-30:]
@@ -15492,9 +15732,20 @@ async def stream_chat_completion(
                         # marker) — a real reasoning-channel tool call is still
                         # captured, but reasoning prose that merely MENTIONS tool
                         # syntax earlier and continues does not stall output.
-                        tool_call_buffering = _text_ends_with_tool_marker(
+                        _generic_reasoning_has_tool_marker = _text_ends_with_tool_marker(
                             _reasoning_tail
                         )
+                        tool_call_buffering = (
+                            _minimax_m3_text_ends_with_tool_marker(_reasoning_tail)
+                            if _is_minimax_m3
+                            else _generic_reasoning_has_tool_marker
+                        )
+                        if tool_call_buffering:
+                            tool_call_buffering_trigger = (
+                                "reasoning:minimax_m3_tail_marker"
+                                if _is_minimax_m3
+                                else "reasoning:tail_marker"
+                            )
                     # GPT-OSS/Harmony native tool format: to=<name> code{...}
                     # Uses regex for specificity (plain "to=" is too broad for markers list)
                     if not tool_call_buffering:
@@ -15514,42 +15765,77 @@ async def stream_chat_completion(
                         )
                         if re.search(r"\bto=\w[\w.]*\s+code\{", _tc_check):
                             tool_call_buffering = True
+                            tool_call_buffering_trigger = "harmony:to_code"
 
                 if tool_call_buffering:
+                    if tool_call_buffering_started_at is None:
+                        tool_call_buffering_started_at = int(completion_tokens or 0)
+                        tool_call_buffering_last_log_at = tool_call_buffering_started_at
+                        logger.info(
+                            "Stream %s entering tool-call buffering: model=%s family=%s "
+                            "completion_tokens=%s trigger=%s content_tail=%r reasoning_tail=%r",
+                            response_id,
+                            request.model,
+                            _family_name,
+                            completion_tokens,
+                            tool_call_buffering_trigger or "unknown",
+                            (accumulated_content or "")[-200:],
+                            (accumulated_reasoning or "")[-200:],
+                        )
+                    elif int(completion_tokens or 0) - tool_call_buffering_last_log_at >= 64:
+                        tool_call_buffering_last_log_at = int(completion_tokens or 0)
+                        logger.info(
+                            "Stream %s still buffering tool-call candidate: "
+                            "buffered_tokens=%s completion_tokens=%s buffer_chars=%s "
+                            "content_tail=%r reasoning_tail=%r",
+                            response_id,
+                            int(completion_tokens or 0) - int(tool_call_buffering_started_at or 0),
+                            completion_tokens,
+                            len(accumulated_content or accumulated_text or ""),
+                            (accumulated_content or "")[-200:],
+                            (accumulated_reasoning or "")[-200:],
+                        )
                     # #219: On the FIRST buffering tick emit a proper OpenAI
                     # streaming tool_calls START delta so strict clients
                     # (OpenCode, AI SDK) see tool-call activity immediately
                     # instead of an opaque sequence of empty deltas. Then keep
                     # the connection alive with spec-clean empty deltas (no
                     # vMLX-only `tool_call_generating` field on the wire).
+                    #
+                    # Only emit START once a tool name is visible. Sending an
+                    # earlier empty-name START makes some clients/renderers keep
+                    # ``name=""`` for display even after the final parsed delta
+                    # supplies the real function name and arguments.
                     if not tool_call_buffering_notified:
-                        tool_call_buffering_notified = True
-                        if _stream_tool_call_start_id is None:
-                            _stream_tool_call_start_id = generate_tool_id()
-                        start_chunk = {
-                            "id": response_id,
-                            "object": "chat.completion.chunk",
-                            "created": _created_ts,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": _stream_tool_call_start_id,
-                                                "type": "function",
-                                                "function": {"name": "", "arguments": ""},
-                                            }
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {json.dumps(start_chunk, ensure_ascii=True)}\n\n"
+                        _start_name = _streaming_tool_start_name(accumulated_text)
+                        if _start_name:
+                            tool_call_buffering_notified = True
+                            if _stream_tool_call_start_id is None:
+                                _stream_tool_call_start_id = generate_tool_id()
+                            start_chunk = {
+                                "id": response_id,
+                                "object": "chat.completion.chunk",
+                                "created": _created_ts,
+                                "model": request.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": _stream_tool_call_start_id,
+                                                    "type": "function",
+                                                    "function": {"name": _start_name, "arguments": ""},
+                                                }
+                                            ],
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(start_chunk, ensure_ascii=True)}\n\n"
                     # Subsequent ticks: spec-clean empty delta (carries usage
                     # if include_usage). No `tool_call_generating` field.
                     buf_chunk = ChatCompletionChunk(
@@ -15634,16 +15920,12 @@ async def stream_chat_completion(
                         streamed_content,
                     )
 
-                # MiniMax-M3 forced/adaptive reasoning can spend the whole
-                # first-pass token budget in the prompt-opened <mm:think>
-                # rail, then emit only a partial visible answer before
-                # finish_reason="length". Defer no-tool visible content from
-                # that first pass until we know whether it ended cleanly; if
-                # it truncates, the post-stream thinking-off answer pass below
-                # emits the usable visible answer instead of leaking a prefix.
+                # MiniMax-M3 visible content must stream as soon as the model
+                # leaves the <mm:think> rail. Keep a copy only as a diagnostic
+                # backstop; do not suppress the delta. The thinking-off answer
+                # pass below is only for true reasoning-only completions.
                 if m3_reasoning_only_answer_enabled and emit_content:
                     deferred_m3_visible_content += emit_content
-                    emit_content = None
 
                 # Skip chunks that have nothing to emit after conversion
                 if not emit_content and not emit_reasoning and not output.finished:
@@ -15683,39 +15965,69 @@ async def stream_chat_completion(
                     tool_call_buffering = _has_tool_marker_or_partial_suffix(
                         accumulated_text
                     )
+                    if tool_call_buffering:
+                        tool_call_buffering_trigger = "standard:tool_marker"
 
                 if tool_call_buffering:
+                    if tool_call_buffering_started_at is None:
+                        tool_call_buffering_started_at = int(completion_tokens or 0)
+                        tool_call_buffering_last_log_at = tool_call_buffering_started_at
+                        logger.info(
+                            "Stream %s entering tool-call buffering (standard path): "
+                            "model=%s family=%s completion_tokens=%s trigger=%s text_tail=%r",
+                            response_id,
+                            request.model,
+                            _family_name,
+                            completion_tokens,
+                            tool_call_buffering_trigger or "unknown",
+                            (accumulated_text or "")[-200:],
+                        )
+                    elif int(completion_tokens or 0) - tool_call_buffering_last_log_at >= 64:
+                        tool_call_buffering_last_log_at = int(completion_tokens or 0)
+                        logger.info(
+                            "Stream %s still buffering tool-call candidate (standard path): "
+                            "buffered_tokens=%s completion_tokens=%s text_tail=%r",
+                            response_id,
+                            int(completion_tokens or 0) - int(tool_call_buffering_started_at or 0),
+                            completion_tokens,
+                            (accumulated_text or "")[-200:],
+                        )
                     # #219: same fix as the reasoning-parser branch — emit a
                     # proper OpenAI streaming tool_calls START delta on the
                     # first buffering tick + keep subsequent chunks spec-clean.
+                    #
+                    # Delay START until a tool name is visible; do not emit an
+                    # empty-name tool call that clients may render permanently.
                     if not tool_call_buffering_notified:
-                        tool_call_buffering_notified = True
-                        if _stream_tool_call_start_id is None:
-                            _stream_tool_call_start_id = generate_tool_id()
-                        start_chunk = {
-                            "id": response_id,
-                            "object": "chat.completion.chunk",
-                            "created": _created_ts,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": _stream_tool_call_start_id,
-                                                "type": "function",
-                                                "function": {"name": "", "arguments": ""},
-                                            }
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {json.dumps(start_chunk, ensure_ascii=True)}\n\n"
+                        _start_name = _streaming_tool_start_name(accumulated_text)
+                        if _start_name:
+                            tool_call_buffering_notified = True
+                            if _stream_tool_call_start_id is None:
+                                _stream_tool_call_start_id = generate_tool_id()
+                            start_chunk = {
+                                "id": response_id,
+                                "object": "chat.completion.chunk",
+                                "created": _created_ts,
+                                "model": request.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": _stream_tool_call_start_id,
+                                                    "type": "function",
+                                                    "function": {"name": _start_name, "arguments": ""},
+                                                }
+                                            ],
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(start_chunk, ensure_ascii=True)}\n\n"
                     buf_chunk = ChatCompletionChunk(
                         id=response_id,
                         created=_created_ts,
@@ -16042,6 +16354,21 @@ async def stream_chat_completion(
             yield "data: [DONE]\n\n"
             return
         else:
+            logger.warning(
+                "Stream %s exited tool-call buffering with no parsed tool calls: "
+                "trigger=%s buffered_tokens=%s raw_chars=%s content_tail=%r reasoning_tail=%r",
+                response_id,
+                tool_call_buffering_trigger or "unknown",
+                (
+                    int(completion_tokens or 0)
+                    - int(tool_call_buffering_started_at or 0)
+                    if tool_call_buffering_started_at is not None
+                    else None
+                ),
+                len(accumulated_text or ""),
+                (accumulated_content or "")[-300:],
+                (accumulated_reasoning or "")[-300:],
+            )
             # No tool calls found despite markers — flush only the UN-STREAMED
             # portion. streamed_content tracks what was actually yielded to client;
             # the remainder needs flushing.
@@ -16139,11 +16466,22 @@ async def stream_chat_completion(
         )
         yield f"data: {_dump_sse_json(fallback_chunk)}\n\n"
 
+    _answer_budget_for_remaining = (
+        m3_reasoning_only_answer_budget
+        if m3_reasoning_only_answer_enabled
+        else reasoning_only_answer_budget
+    )
+    _answer_remaining_budget = max(
+        0,
+        int(_answer_budget_for_remaining or kwargs.get("max_tokens") or 256)
+        - int(completion_tokens or 0),
+    )
     if (
         not content_was_emitted
         and (m3_reasoning_only_answer_enabled or reasoning_only_answer_enabled)
         and accumulated_reasoning.strip()
         and not tool_calls_emitted
+        and _answer_remaining_budget > 0
     ):
         _answer_family = (
             "MiniMax-M3"
@@ -16173,15 +16511,9 @@ async def stream_chat_completion(
         answer_kwargs = dict(kwargs)
         answer_kwargs["enable_thinking"] = False
         # Draw the bounded answer pass from the turn's REMAINING output budget,
-        # not a fresh full one. The reasoning pass already spent
-        # completion_tokens against the same resolved max_tokens; a fresh
-        # _answer_budget here doubled total output past the cap (openPangu:
-        # 4096 reasoning + 4096 answer = 8192 > the 4096 the client asked for).
-        # max(1, …) keeps a valid insert; if reasoning consumed the whole
-        # budget the turn correctly ends length-capped with no answer pass room.
-        answer_kwargs["max_tokens"] = max(
-            1, int(_answer_budget or 256) - int(completion_tokens or 0)
-        )
+        # not a fresh full one. If reasoning consumed the whole budget, do not
+        # run the pass: strict max_tokens semantics require no extra output.
+        answer_kwargs["max_tokens"] = _answer_remaining_budget
         answer_ct_kwargs = dict(answer_kwargs.get("chat_template_kwargs") or {})
         if _answer_family == "MiniMax-M3":
             answer_ct_kwargs["thinking_mode"] = "disabled"
@@ -16192,36 +16524,72 @@ async def stream_chat_completion(
         answer_kwargs.pop("tools", None)
         answer_kwargs.pop("_vmlx_tools_present", None)
         answer_kwargs.pop("_vmlx_template_tools", None)
+        answer_kwargs["request_id"] = f"{response_id}:visible-answer"
         try:
-            answer_output = await _await_chat_with_disconnect_abort(
-                engine,
-                messages=answer_messages,
-                chat_kwargs=answer_kwargs,
-                timeout=_stream_timeout,
-                fastapi_request=fastapi_request,
-                request_id=f"{response_id}:visible-answer",
-                endpoint=f"Chat Completions {_answer_family} visible answer pass",
-            )
-            answer_text = _responses_fast_path_visible_text(answer_output, request)
-            answer_text = _finalize_visible_text_for_request(answer_text, request)
-            if answer_text:
-                content_was_emitted = True
-                streamed_content += answer_text
-                completion_tokens += int(
-                    getattr(answer_output, "completion_tokens", 0) or 0
+            fallback_seen = ""
+            answer_completion_tokens = 0
+            async for answer_output in _stream_with_keepalive(
+                engine.stream_chat(messages=answer_messages, **answer_kwargs),
+                total_timeout=_stream_timeout,
+            ):
+                if answer_output is None:
+                    yield ": keep-alive\n\n"
+                    continue
+                if fastapi_request and await fastapi_request.is_disconnected():
+                    if hasattr(engine, "abort_request"):
+                        await engine.abort_request(answer_kwargs["request_id"])
+                    break
+                raw = getattr(answer_output, "new_text", "") or ""
+                if raw.startswith(fallback_seen):
+                    raw_delta = raw[len(fallback_seen) :]
+                    fallback_seen = raw
+                else:
+                    raw_delta = raw
+                    fallback_seen += raw_delta
+                answer_text = _finalize_visible_text_for_request(
+                    strip_marker_tokens_delta(raw_delta),
+                    request,
                 )
-                answer_chunk = ChatCompletionChunk(
-                    id=response_id,
-                    created=_created_ts,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=answer_text),
-                            finish_reason="stop",
-                        )
-                    ],
+                if answer_text:
+                    content_was_emitted = True
+                    streamed_content += answer_text
+                    answer_chunk = ChatCompletionChunk(
+                        id=response_id,
+                        created=_created_ts,
+                        model=request.model,
+                        choices=[
+                            ChatCompletionChunkChoice(
+                                delta=ChatCompletionChunkDelta(content=answer_text),
+                                finish_reason=(
+                                    getattr(answer_output, "finish_reason", None)
+                                    if getattr(answer_output, "finished", False)
+                                    else None
+                                ),
+                            )
+                        ],
+                    )
+                    yield f"data: {_dump_sse_json(answer_chunk)}\n\n"
+                elif getattr(answer_output, "finished", False):
+                    finish_chunk = ChatCompletionChunk(
+                        id=response_id,
+                        created=_created_ts,
+                        model=request.model,
+                        choices=[
+                            ChatCompletionChunkChoice(
+                                delta=ChatCompletionChunkDelta(),
+                                finish_reason=getattr(
+                                    answer_output, "finish_reason", None
+                                )
+                                or "stop",
+                            )
+                        ],
+                    )
+                    yield f"data: {_dump_sse_json(finish_chunk)}\n\n"
+                answer_completion_tokens = int(
+                    getattr(answer_output, "completion_tokens", 0)
+                    or answer_completion_tokens
                 )
-                yield f"data: {_dump_sse_json(answer_chunk)}\n\n"
+            completion_tokens += answer_completion_tokens
         except Exception as e:
             logger.error(
                 "%s Chat Completions visible answer pass failed for %s: %s",
@@ -16492,6 +16860,8 @@ async def stream_responses_api(
     structured function_call events at the end.
     """
     response_id = f"resp_{uuid.uuid4().hex[:12]}"
+    _TOOL_CALL_PARSE_REQUEST_ID.set(response_id)
+    _TOOL_CALL_PARSE_ROUTE.set("/v1/responses:stream")
     kwargs["request_id"] = response_id
     seq = 0
     created_at = int(time.time())
@@ -16554,8 +16924,16 @@ async def stream_responses_api(
     _suppress_tools = getattr(request, "tool_choice", None) == "none"
     _request_has_tools = bool(getattr(request, "tools", None))
     _stream_tools_available = bool(kwargs.get("tools")) or _request_has_tools
-    tool_call_active = _stream_tools_available and not _suppress_tools
+    # When the server was started with --enable-auto-tool-choice and a parser
+    # is configured, buffer/parse native tool calls even for requests that
+    # carry no tools — matches the non-streaming path (see stream_chat_completion).
+    tool_call_active = (
+        _stream_tools_available or _server_tool_parser_configured()
+    ) and not _suppress_tools
     tool_call_buffering = False
+    tool_call_buffering_started_at: int | None = None
+    tool_call_buffering_last_log_at = 0
+    tool_call_buffering_trigger = ""
     # Early-stop after a complete tool-call turn (opt-in per tool parser via
     # STREAM_STOPS_AFTER_COMPLETE_CALL) — mirrors stream_chat_completion.
     _tc_stop_parser = (
@@ -16693,7 +17071,7 @@ async def stream_responses_api(
     ):
         try:
             _requested_output_budget = int(kwargs.get("max_tokens") or 256)
-            m3_reasoning_only_answer_budget = max(32, _requested_output_budget)
+            m3_reasoning_only_answer_budget = _requested_output_budget
             m3_reasoning_only_answer_enabled = True
             _requested_thinking_budget = getattr(request, "max_thinking_tokens", None)
             if _requested_thinking_budget is not None:
@@ -17073,9 +17451,30 @@ async def stream_responses_api(
                         # Check for tool call markers in content and reasoning
                         if tool_call_active and not tool_call_buffering:
                             if delta_msg.content and accumulated_content:
-                                tool_call_buffering = _has_tool_marker_or_partial_suffix(
+                                _content_has_tool_marker = (
+                                    _has_minimax_m3_tool_marker_or_partial_suffix(
+                                        accumulated_content
+                                    )
+                                    if _is_minimax_m3
+                                    else _has_tool_marker_or_partial_suffix(
+                                        accumulated_content
+                                    )
+                                )
+                                _content_forms_json_tool = _content_forms_raw_json_tool_call(
                                     accumulated_content
-                                ) or _content_forms_raw_json_tool_call(accumulated_content)
+                                )
+                                tool_call_buffering = (
+                                    _content_has_tool_marker
+                                    or _content_forms_json_tool
+                                )
+                                if tool_call_buffering:
+                                    tool_call_buffering_trigger = (
+                                        "content:minimax_m3_marker"
+                                        if (_is_minimax_m3 and _content_has_tool_marker)
+                                        else "content:tool_marker"
+                                        if _content_has_tool_marker
+                                        else "content:raw_json_tool"
+                                    )
                             if not tool_call_buffering and delta_msg.reasoning:
                                 _reasoning_tail = (
                                     accumulated_reasoning[-30:]
@@ -17085,9 +17484,21 @@ async def stream_responses_api(
                                 # #199-2A: see stream_chat_completion — buffer only
                                 # when the reasoning tail is ACTIVELY emitting a
                                 # tool marker, not on a mere mention in prose.
-                                tool_call_buffering = _text_ends_with_tool_marker(
-                                    _reasoning_tail
+                                tool_call_buffering = (
+                                    _minimax_m3_text_ends_with_tool_marker(
+                                        _reasoning_tail
+                                    )
+                                    if _is_minimax_m3
+                                    else _text_ends_with_tool_marker(
+                                        _reasoning_tail
+                                    )
                                 )
+                                if tool_call_buffering:
+                                    tool_call_buffering_trigger = (
+                                        "reasoning:minimax_m3_tail_marker"
+                                        if _is_minimax_m3
+                                        else "reasoning:tail_marker"
+                                    )
                             # GPT-OSS/Harmony native tool format: to=<name> code{...}
                             if not tool_call_buffering:
                                 _tc_check = (
@@ -17106,8 +17517,37 @@ async def stream_responses_api(
                                 )
                                 if re.search(r"\bto=\w[\w.]*\s+code\{", _tc_check):
                                     tool_call_buffering = True
+                                    tool_call_buffering_trigger = "harmony:to_code"
 
                         if tool_call_buffering:
+                            if tool_call_buffering_started_at is None:
+                                tool_call_buffering_started_at = int(completion_tokens or 0)
+                                tool_call_buffering_last_log_at = tool_call_buffering_started_at
+                                logger.info(
+                                    "Responses stream %s entering tool-call buffering: "
+                                    "model=%s family=%s completion_tokens=%s trigger=%s "
+                                    "content_tail=%r reasoning_tail=%r",
+                                    response_id,
+                                    request.model,
+                                    _family_name,
+                                    completion_tokens,
+                                    tool_call_buffering_trigger or "unknown",
+                                    (accumulated_content or "")[-200:],
+                                    (accumulated_reasoning or "")[-200:],
+                                )
+                            elif int(completion_tokens or 0) - tool_call_buffering_last_log_at >= 64:
+                                tool_call_buffering_last_log_at = int(completion_tokens or 0)
+                                logger.info(
+                                    "Responses stream %s still buffering tool-call candidate: "
+                                    "buffered_tokens=%s completion_tokens=%s buffer_chars=%s "
+                                    "content_tail=%r reasoning_tail=%r",
+                                    response_id,
+                                    int(completion_tokens or 0) - int(tool_call_buffering_started_at or 0),
+                                    completion_tokens,
+                                    len(accumulated_content or full_text or ""),
+                                    (accumulated_content or "")[-200:],
+                                    (accumulated_reasoning or "")[-200:],
+                                )
                             # Emit heartbeat during tool call buffering so the client
                             # sees activity (matches ChatCompletion heartbeat behavior).
                             yield _sse(
@@ -17185,8 +17625,35 @@ async def stream_responses_api(
                         tool_call_buffering = _has_tool_marker_or_partial_suffix(
                             full_text
                         )
+                        if tool_call_buffering:
+                            tool_call_buffering_trigger = "standard:tool_marker"
 
                     if tool_call_buffering:
+                        if tool_call_buffering_started_at is None:
+                            tool_call_buffering_started_at = int(completion_tokens or 0)
+                            tool_call_buffering_last_log_at = tool_call_buffering_started_at
+                            logger.info(
+                                "Responses stream %s entering tool-call buffering "
+                                "(standard path): model=%s family=%s completion_tokens=%s "
+                                "trigger=%s text_tail=%r",
+                                response_id,
+                                request.model,
+                                _family_name,
+                                completion_tokens,
+                                tool_call_buffering_trigger or "unknown",
+                                (full_text or "")[-200:],
+                            )
+                        elif int(completion_tokens or 0) - tool_call_buffering_last_log_at >= 64:
+                            tool_call_buffering_last_log_at = int(completion_tokens or 0)
+                            logger.info(
+                                "Responses stream %s still buffering tool-call candidate "
+                                "(standard path): buffered_tokens=%s completion_tokens=%s "
+                                "text_tail=%r",
+                                response_id,
+                                int(completion_tokens or 0) - int(tool_call_buffering_started_at or 0),
+                                completion_tokens,
+                                (full_text or "")[-200:],
+                            )
                         # Emit heartbeat during tool call buffering (standard path)
                         yield _sse(
                             "response.heartbeat",
@@ -17399,6 +17866,23 @@ async def stream_responses_api(
 
     display_text = ""
 
+    if tool_call_buffering and not tool_calls:
+        logger.warning(
+            "Responses stream %s exited tool-call buffering with no parsed tool calls: "
+            "trigger=%s buffered_tokens=%s raw_chars=%s content_tail=%r reasoning_tail=%r",
+            response_id,
+            tool_call_buffering_trigger or "unknown",
+            (
+                int(completion_tokens or 0)
+                - int(tool_call_buffering_started_at or 0)
+                if tool_call_buffering_started_at is not None
+                else None
+            ),
+            len(full_text or ""),
+            (accumulated_content or "")[-300:],
+            (accumulated_reasoning or "")[-300:],
+        )
+
     if tool_calls:
         # Apply reasoning parser to the cleaned (pre-tool-call) text
         if request_parser and cleaned_text:
@@ -17579,11 +18063,22 @@ async def stream_responses_api(
             # here was the bug that pollutes history.
             if not reasoning_was_streamed:
                 display_text = clean_output_text(full_text) if full_text else ""
+        _answer_budget_for_remaining = (
+            m3_reasoning_only_answer_budget
+            if m3_reasoning_only_answer_enabled
+            else reasoning_only_answer_budget
+        )
+        _answer_remaining_budget = max(
+            0,
+            int(_answer_budget_for_remaining or kwargs.get("max_tokens") or 256)
+            - int(completion_tokens or 0),
+        )
         if (
             not display_text
             and (m3_reasoning_only_answer_enabled or reasoning_only_answer_enabled)
             and accumulated_reasoning.strip()
             and not tool_calls
+            and _answer_remaining_budget > 0
         ):
             _answer_family = (
                 "MiniMax-M3"
@@ -17613,13 +18108,10 @@ async def stream_responses_api(
             answer_kwargs = dict(kwargs)
             answer_kwargs["enable_thinking"] = False
             # Draw the bounded answer pass from the turn's REMAINING output
-            # budget, not a fresh full one (see the Chat Completions site): the
-            # reasoning pass already spent completion_tokens against the same
-            # resolved max_tokens, so a fresh _answer_budget doubled total
-            # output past the client's cap. max(1, …) keeps a valid insert.
-            answer_kwargs["max_tokens"] = max(
-                1, int(_answer_budget or 256) - int(completion_tokens or 0)
-            )
+            # budget, not a fresh full one. If reasoning consumed the whole
+            # budget, do not run the pass; strict max_tokens semantics require
+            # no extra output.
+            answer_kwargs["max_tokens"] = _answer_remaining_budget
             answer_ct_kwargs = dict(answer_kwargs.get("chat_template_kwargs") or {})
             if _answer_family == "MiniMax-M3":
                 answer_ct_kwargs["thinking_mode"] = "disabled"
@@ -17635,35 +18127,51 @@ async def stream_responses_api(
                 if m3_reasoning_only_answer_enabled
                 else f"Responses API {_answer_family} visible answer pass"
             )
+            answer_kwargs["request_id"] = f"{response_id}:visible-answer"
             try:
-                answer_output = await _await_chat_with_disconnect_abort(
-                    engine,
-                    messages=answer_messages,
-                    chat_kwargs=answer_kwargs,
-                    timeout=_stream_timeout,
-                    fastapi_request=fastapi_request,
-                    request_id=f"{response_id}:visible-answer",
-                    endpoint=answer_endpoint,
-                )
-                answer_text = _responses_fast_path_visible_text(answer_output, request)
-                answer_text = _finalize_visible_text_for_request(answer_text, request)
-                if answer_text:
-                    display_text = answer_text
-                    content_was_emitted = True
-                    streamed_text += answer_text
-                    completion_tokens += int(
-                        getattr(answer_output, "completion_tokens", 0) or 0
+                fallback_seen = ""
+                answer_completion_tokens = 0
+                async for answer_output in _stream_with_keepalive(
+                    engine.stream_chat(messages=answer_messages, **answer_kwargs),
+                    total_timeout=_stream_timeout,
+                ):
+                    if answer_output is None:
+                        yield ": keep-alive\n\n"
+                        continue
+                    if fastapi_request and await fastapi_request.is_disconnected():
+                        if hasattr(engine, "abort_request"):
+                            await engine.abort_request(answer_kwargs["request_id"])
+                        break
+                    raw = getattr(answer_output, "new_text", "") or ""
+                    if raw.startswith(fallback_seen):
+                        raw_delta = raw[len(fallback_seen) :]
+                        fallback_seen = raw
+                    else:
+                        raw_delta = raw
+                        fallback_seen += raw_delta
+                    answer_text = _finalize_visible_text_for_request(
+                        strip_marker_tokens_delta(raw_delta),
+                        request,
                     )
-                    yield _sse(
-                        "response.output_text.delta",
-                        {
-                            "type": "response.output_text.delta",
-                            "item_id": msg_id,
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "delta": answer_text,
-                        },
+                    if answer_text:
+                        display_text += answer_text
+                        content_was_emitted = True
+                        streamed_text += answer_text
+                        yield _sse(
+                            "response.output_text.delta",
+                            {
+                                "type": "response.output_text.delta",
+                                "item_id": msg_id,
+                                "output_index": output_index,
+                                "content_index": 0,
+                                "delta": answer_text,
+                            },
+                        )
+                    answer_completion_tokens = int(
+                        getattr(answer_output, "completion_tokens", 0)
+                        or answer_completion_tokens
                     )
+                completion_tokens += answer_completion_tokens
             except Exception as e:
                 logger.error(
                     "%s visible answer pass failed for %s: %s",

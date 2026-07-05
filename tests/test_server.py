@@ -2350,6 +2350,126 @@ class TestOpenAILogprobsFormatting:
         assert visible == "2 < 3"
 
     @pytest.mark.asyncio
+    async def test_streaming_chat_prose_angle_bracket_no_phantom_tool_call(
+        self, monkeypatch
+    ):
+        """A good text answer containing prose ``<...>`` (e.g. ``<ttl>`` in a
+        Redis distributed-lock example) must NOT trigger a phantom empty
+        ``name=""`` tool call when tools are active.
+
+        Reproduces the MiniMax-M3 pi session bug: the model produced a correct
+        Redis overview whose body contained ``SET key value NX PX <ttl>``; the
+        single-``<`` partial-marker probe triggered tool-call buffering, the
+        post-stream parser found no real call, and the already-emitted empty
+        START delta surfaced to pi as a bogus ``Tool  not found`` after the
+        good answer (see logs/minimax_run_7.log + pi-session export)."""
+        import json
+        from types import SimpleNamespace
+
+        import vmlx_engine.server as server
+        from vmlx_engine.api.models import ChatCompletionRequest, Message
+        from vmlx_engine.engine.base import GenerationOutput
+
+        # Mirrors the live answer: prose with an angle-bracket fragment that
+        # is NOT a tool marker, followed by a normal finish.
+        full = (
+            "Redis distributed locks use `SET key value NX PX <ttl>` (Redlock). "
+            "What direction would you like to take?"
+        )
+
+        class _Engine:
+            tokenizer = SimpleNamespace(has_thinking=False)
+
+            async def stream_chat(self, *, messages, **kwargs):
+                # Stream in two chunks so the ``<ttl>`` fragment is seen mid-stream.
+                first = full[: full.index("<ttl>") + len("<ttl>")]
+                second = full[len(first) :]
+                yield GenerationOutput(
+                    text=first,
+                    new_text=first,
+                    tokens=[10],
+                    prompt_tokens=6,
+                    completion_tokens=len(first),
+                    finished=False,
+                    finish_reason=None,
+                )
+                yield GenerationOutput(
+                    text=full,
+                    new_text=second,
+                    tokens=[10, 11],
+                    prompt_tokens=6,
+                    completion_tokens=len(full),
+                    finished=True,
+                    finish_reason="stop",
+                )
+
+        monkeypatch.setattr(server, "_default_timeout", 5.0)
+        monkeypatch.setattr(server, "_model_name", "MiniMax-M3-Medium-JANG_2L")
+        monkeypatch.setattr(server, "_model_path", None)
+        monkeypatch.setattr(server, "_reasoning_parser", None)
+        monkeypatch.setattr(server, "_tool_call_parser", "minimax_m3")
+
+        request = ChatCompletionRequest(
+            model="MiniMax-M3-Medium-JANG_2L",
+            messages=[Message(role="user", content="can we think about redis?")],
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ask",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "questions": {"type": "array"},
+                            },
+                            "required": ["questions"],
+                        },
+                    },
+                }
+            ],
+        )
+
+        chunks = []
+        async for line in server.stream_chat_completion(
+            _Engine(),
+            [m.model_dump(exclude_none=True) for m in request.messages],
+            request,
+            fastapi_request=None,
+        ):
+            if line.startswith("data: ") and line.strip() != "data: [DONE]":
+                chunks.append(json.loads(line.removeprefix("data: ")))
+
+        tool_call_deltas = [
+            tc
+            for chunk in chunks
+            for choice in chunk.get("choices", [])
+            for tc in (choice.get("delta", {}).get("tool_calls") or [])
+        ]
+        visible = "".join(
+            choice.get("delta", {}).get("content") or ""
+            for chunk in chunks
+            for choice in chunk.get("choices", [])
+        )
+        finish_reasons = [
+            choice.get("finish_reason")
+            for chunk in chunks
+            for choice in chunk.get("choices", [])
+            if choice.get("finish_reason")
+        ]
+
+        # The good answer must be fully visible, including the prose <ttl>.
+        assert visible == full, f"visible text lost: {visible!r}"
+        # No phantom empty tool call may be created.
+        assert tool_call_deltas == [], (
+            f"phantom tool_calls delta emitted: {tool_call_deltas!r}"
+        )
+        # Must finish as a normal stop, not as tool_calls.
+        assert finish_reasons == ["stop"], (
+            f"expected finish_reason=['stop'], got {finish_reasons!r}"
+        )
+
+    @pytest.mark.asyncio
     async def test_streaming_chat_hides_zaya_visual_grounding_markup(self, monkeypatch):
         """ZAYA-VL point spans are control markup, not visible assistant text."""
         import json

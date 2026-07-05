@@ -516,12 +516,20 @@ class TestServerForwarding:
         assert getattr(exc.value, "status_code", None) == 400
 
     def test_streaming_tool_detection_requires_request_tools(self):
-        """Streaming paths should not buffer tool-call markers unless tools
-        were actually passed into the request/template."""
+        """Streaming paths must buffer/parse native tool-call markers whenever a
+        tool-call parser is configured on the server (--enable-auto-tool-choice
+        --tool-call-parser), even if the request itself carries no tools.
+
+        This matches the non-streaming path (_parse_tool_calls always uses the
+        configured parser). Without it, models that emit native tool calls
+        unprompted (e.g. MiniMax-M3's built-in <invoke>) leak raw XML to the
+        client instead of being parsed into tool_calls deltas. The request-tools
+        condition alone is still honored when NO server parser is configured."""
         src = self._read_server()
         assert "_stream_tools_available = bool(kwargs.get(\"tools\")) or _request_has_tools" in src
-        assert "tool_call_active = _stream_tools_available and not _suppress_tools" in src
-        assert "(_enable_auto_tool_choice or _tool_call_parser is not None or _request_has_tools" not in src
+        assert "_stream_tools_available or _server_tool_parser_configured()" in src
+        # The request-tools-only gating must NOT be the sole condition.
+        assert "tool_call_active = _stream_tools_available and not _suppress_tools" not in src
 
     def test_explicit_cli_repetition_penalty_wins_over_dsv4_bundle_default(self, tmp_path, monkeypatch):
         """DSV4 bundles carry calibrated sampling defaults.
