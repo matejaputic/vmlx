@@ -5833,12 +5833,67 @@ def _jang_needs_norm_shift(flat: dict) -> bool:
     return False
 
 
+def _object_declares_minimax_m3(obj) -> bool:
+    """Return True when a loaded/runtime object declares MiniMax-M3.
+
+    MiniMax-M3 uses Gemma-style RMSNorm modules whose forward path already
+    applies ``1.0 + weight``.  The generic JANG norm-shift fix below is for
+    runtimes that multiply by the stored weight directly (notably Qwen3.5
+    JANG); applying it to M3 double-shifts every language norm and corrupts
+    logits into token-level gibberish.
+    """
+
+    seen: set[int] = set()
+    stack = [obj]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        current_dict = getattr(current, "__dict__", None)
+        if isinstance(current_dict, dict):
+            model_type = str(current_dict.get("model_type", "") or "").lower()
+            if model_type in {"minimax_m3", "minimax_m3_vl"}:
+                return True
+            for key in ("args", "config", "text_config"):
+                value = current_dict.get(key)
+                if value is not None:
+                    stack.append(value)
+        if isinstance(current, dict):
+            model_type = str(current.get("model_type", "") or "").lower()
+            if model_type in {"minimax_m3", "minimax_m3_vl"}:
+                return True
+            for key in ("text_config", "config", "args"):
+                value = current.get(key)
+                if value is not None:
+                    stack.append(value)
+            continue
+        model_type = str(getattr(current, "model_type", "") or "").lower()
+        if model_type in {"minimax_m3", "minimax_m3_vl"}:
+            return True
+        for attr in ("args", "config", "text_config"):
+            try:
+                value = getattr(current, attr, None)
+            except Exception:
+                value = None
+            if value is not None:
+                stack.append(value)
+    return False
+
+
 def apply_jang_norm_shift(model) -> int:
     """Add +1.0 to qwen3.5 (Gemma-style) language RMSNorm weights that JANG stores
     un-shifted. Auto-detects, so it is a no-op for MXFP/already-shifted/standard
     RMSNorm bundles. Mirrors the vmlx-swift runtime shift; without it qwen3.5
     JANG_4M/6M bundles (e.g. Ornith-1.0) emit only garbage."""
     from mlx.utils import tree_flatten, tree_unflatten
+
+    if _object_declares_minimax_m3(model):
+        logger.info(
+            "Skipping JANG +1 scale_shift for MiniMax-M3: runtime "
+            "GemmaRMSNorm already applies 1.0 + weight."
+        )
+        return 0
 
     try:
         flat = dict(tree_flatten(model.parameters()))

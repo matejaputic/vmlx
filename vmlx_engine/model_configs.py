@@ -1151,6 +1151,31 @@ def register_all(registry=None):
 
     # ── MiniMax ──
 
+    # MiniMax-M3 chat template uses the same core sentinels as MiniMax M2:
+    # `]~b]` (200019) prefixes every role start and `[e~[` (200020) ends
+    # turns. Generation starts after `]~b]ai\n`, so legitimate assistant
+    # output should never emit `]~b]`; if it does, the model is hallucinating
+    # a new turn and must stop. `]~!b[` (200034) is the beginning-of-document
+    # token used before the root/system section and is also never legitimate
+    # mid-response. Without these extra stops, M3 can invisibly emit a new
+    # role marker and loop into repeated assistant turns.
+    _register(
+        ModelConfig(
+            family_name="minimax_m3",
+            model_types=["minimax_m3", "minimax_m3_vl"],
+            cache_type="kv",
+            eos_tokens=["[e~[", "]~b]", "]~!b["],
+            tool_parser="minimax_m3",
+            reasoning_parser="minimax_m3",
+            think_in_template=False,
+            supports_thinking=True,
+            supports_native_tools=True,
+            is_mllm=True,
+            architecture_hints={"default_enable_thinking": False},
+            priority=4,
+        )
+    )
+
     # MiniMax M2/M2.5/M2.7 chat template uses `]~b]` (token id 200019) as the
     # role-boundary prefix for every role start (`]~b]system`, `]~b]user`,
     # `]~b]ai`, `]~b]tool`). The generation prompt is `]~b]ai\n<think>\n`, so

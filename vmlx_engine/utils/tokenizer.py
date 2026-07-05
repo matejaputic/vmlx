@@ -946,6 +946,15 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
             "generic mlx_lm.load resolution"
         )
 
+    # Register the vendored MiniMax-M3 (minimax_m3_vl) runtime under
+    # mlx_lm.models.minimax_m3_vl so the text loader can resolve
+    # model_type=minimax_m3_vl. Idempotent — re-registration is a no-op.
+    try:
+        from ..models.minimax_m3.minimax_m3_register import register_minimax_m3_runtime
+        register_minimax_m3_runtime()
+    except Exception as _m3reg_e:
+        logger.debug("register_minimax_m3_runtime skipped: %s", _m3reg_e)
+
     tokenizer_config = tokenizer_config or {}
     # Q1 (audit-2026-04-07): trust_remote_code=True silences the noisy HF
     # warning on load for models with custom tokenizer_config classes

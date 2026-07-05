@@ -118,6 +118,41 @@ class TestModelConfigRegistry:
             result = empty_registry.lookup("totally-unknown-model")
         assert result.family_name == "unknown"
 
+    def test_minimax_m3_jang_stamp_defaults_to_m3_parsers(self, empty_registry, tmp_path):
+        """Older MiniMax-M3 JANG stamps may omit parser ids; registry fills them."""
+
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "minimax_m3_vl",
+                    "vision_config": {"hidden_size": 1280},
+                }
+            )
+        )
+        (tmp_path / "jang_config.json").write_text(
+            json.dumps(
+                {
+                    "capabilities": {
+                        "family": "minimax_m3",
+                        "cache_type": "kv",
+                        "modality": "vision",
+                    }
+                }
+            )
+        )
+
+        result = empty_registry.lookup(str(tmp_path))
+
+        assert result.family_name == "minimax_m3"
+        assert result.tool_parser == "minimax_m3"
+        assert result.reasoning_parser == "minimax_m3"
+        assert result.supports_native_tools is True
+        assert result.supports_thinking is True
+        assert result.think_in_template is False
+        assert result.eos_tokens == ["[e~[", "]~b]", "]~!b["]
+        assert result.architecture_hints["default_enable_thinking"] is False
+        assert result.is_mllm is True
+
     def test_lookup_image_model_dirs_do_not_warn_about_missing_text_config(
         self, empty_registry, tmp_path, caplog
     ):
@@ -1791,6 +1826,22 @@ class TestModelConfigs:
         assert config.reasoning_parser == "minimax_m2"
         assert config.think_in_template is True
 
+    def test_minimax_m3_config(self, registry):
+        config = self._lookup(
+            registry,
+            "JANGQ-AI/MiniMax-M3-Medium-JANG_2L",
+            "minimax_m3_vl",
+        )
+        assert config.family_name == "minimax_m3"
+        assert config.tool_parser == "minimax_m3"
+        assert config.reasoning_parser == "minimax_m3"
+        assert config.think_in_template is False
+        assert config.supports_native_tools is True
+        assert config.supports_thinking is True
+        assert config.is_mllm is True
+        assert config.eos_tokens == ["[e~[", "]~b]", "]~!b["]
+        assert config.architecture_hints["default_enable_thinking"] is False
+
     def test_mimo_v2_jang2l_registry_contract(self, registry):
         config = self._lookup(registry, "JANGQ-AI/MiMo-V2.5-JANG_2L", "mimo_v2")
 
@@ -2100,6 +2151,31 @@ class TestModelConfigComprehensiveChecks:
             "Generation begins after `]~b]ai\\n<think>\\n`, so legitimate "
             "model output never contains this token."
         )
+
+    def test_minimax_m3_eos_includes_role_boundary_marker(self, registry):
+        """REGRESSION (2026-07-03): MiniMax-M3 can invisibly emit `]~b]`
+        and continue into another assistant turn, causing repeated paragraphs.
+
+        M3's chat template uses `[e~[` (200020) for turn EOS and `]~b]`
+        (200019) for every role start. The generation prompt is `]~b]ai\n`,
+        so assistant content must stop if `]~b]` appears. `]~!b[` (200034)
+        is the document-begin token and is also never valid mid-response.
+        """
+        registry.clear_cache()
+        with patch(
+            "vmlx_engine.model_config_registry.load_config",
+            _mock_load_config("minimax_m3_vl"),
+        ):
+            config = registry.lookup("JANGQ-AI/MiniMax-M3-Medium-JANG_2L")
+        assert config.family_name == "minimax_m3"
+        assert config.eos_tokens is not None
+        assert "[e~[" in config.eos_tokens
+        assert config.architecture_hints["default_enable_thinking"] is False
+        assert "]~b]" in config.eos_tokens, (
+            "MiniMax-M3 must stop on its role-boundary token `]~b]` (200019); "
+            "otherwise repeated hidden role turns can leak as repeated text."
+        )
+        assert "]~!b[" in config.eos_tokens
 
     def test_zaya1_vl_registered_with_full_contract(self, registry):
         """REGRESSION (2026-05-09): Local ZAYA1-VL bundles stamp

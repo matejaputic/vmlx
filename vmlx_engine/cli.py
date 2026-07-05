@@ -91,6 +91,70 @@ def _validate_lora_args_for_model_type(args, *, is_image: bool) -> None:
         )
 
 
+def _apply_minimax_m3_runtime_policy(
+    args,
+    logger,
+    *,
+    model_type: str = "minimax_m3_vl",
+    has_vl: bool = True,
+) -> bool:
+    """Apply MiniMax-M3 runtime invariants for local paths and HF ids.
+
+    MiniMax-M3's native MSA cache owns K/V plus the Lightning-Indexer
+    ``idx_keys`` lane. Generic paged KV and generic TurboQuant KV must stay off;
+    JIT is also disabled because dynamic block selection is path-dependent.
+    """
+
+    if bool(getattr(args, "_minimax_m3_runtime_policy_applied", False)):
+        return False
+
+    if has_vl:
+        os.environ["VMLX_M3_VL"] = "1"
+        if getattr(args, "is_mllm", False):
+            args.is_mllm = False
+            logger.warning(
+                "MiniMax-M3 VL uses vMLX's text-routed MSA/VL runtime; "
+                "ignoring --is-mllm to avoid the unsupported mlx_vlm "
+                "minimax_m3_vl loader."
+            )
+
+    jit_forced_off = bool(getattr(args, "enable_jit", False))
+    if jit_forced_off:
+        args.enable_jit = False
+        logger.warning(
+            "MiniMax-M3 detected — ignoring --enable-jit. The MSA dynamic "
+            "cache (idx_keys + block selection) is untraceable by mx.compile "
+            "and degenerates into loops; staying on the uncompiled scheduler path."
+        )
+
+    if getattr(args, "use_paged_cache", False):
+        args.use_paged_cache = False
+        logger.warning(
+            "MiniMax-M3 detected — disabling generic --use-paged-cache. "
+            "M3 prefix/disk reuse must store native MSA prompt-boundary "
+            "state with keys/values/idx_keys, not generic paged KV pages."
+        )
+
+    args.kv_cache_quantization = "none"
+    args.kv_cache_quantization_explicit = False
+    args._m3_force_no_kv_cache_quantization = True
+    args._minimax_m3_runtime_policy_applied = True
+    os.environ.pop("VMLX_FORCE_TQ_AUTO", None)
+    os.environ["VMLX_DISABLE_TQ_KV"] = "1"
+    logger.info(
+        "MiniMax-M3 AUTODETECTED (model_type=%s) -> auto-settings: "
+        "paged_cache=%s, tq_kv=SKIP(native MSA), vl_route=%s, "
+        "tool_parser=%s, reasoning_parser=%s, jit=%s, msa_per_step_sync=ON",
+        model_type or "minimaxm3",
+        "OFF" if not getattr(args, "use_paged_cache", False) else "ON(!)",
+        "ON" if os.environ.get("VMLX_M3_VL") else "off",
+        getattr(args, "tool_call_parser", None) or "none",
+        getattr(args, "reasoning_parser", None) or "auto/none",
+        "OFF(forced)" if jit_forced_off else "off",
+    )
+    return True
+
+
 def _bundle_declares_mxtq_jangtq(model_path: str | None) -> bool:
     """Return true for bundles that should not enter MPP_NAX auto by default."""
 
@@ -582,42 +646,11 @@ def serve_command(args):
             _m3_arch = " ".join(str(a) for a in (_m3_c.get("architectures") or [])).lower()
             if _m3_mt in {"minimax_m3", "minimax_m3_vl"} or "minimaxm3" in _m3_arch:
                 _m3_has_vl = _m3_mt == "minimax_m3_vl" or bool(_m3_c.get("vision_config"))
-                if _m3_has_vl:
-                    _m3_os.environ["VMLX_M3_VL"] = "1"
-                    if getattr(args, "is_mllm", False):
-                        args.is_mllm = False
-                        logger.warning(
-                            "MiniMax-M3 VL uses vMLX's text-routed MSA/VL runtime; "
-                            "ignoring --is-mllm to avoid the unsupported mlx_vlm "
-                            "minimax_m3_vl loader."
-                        )
-                # M3's MSA dual-cache is dynamic/path-dependent (idx_keys grow and
-                # the Lightning-Indexer block selection changes every step).
-                # mx.compile (JIT) traces a STATIC graph and cannot follow that —
-                # it corrupts long generations into repetition loops. Disable JIT
-                # for M3, mirroring the DSV4 path-dependent-cache precedent above.
-                _m3_jit_forced_off = bool(getattr(args, "enable_jit", False))
-                if _m3_jit_forced_off:
-                    args.enable_jit = False
-                    logger.warning(
-                        "MiniMax-M3 detected — ignoring --enable-jit. The MSA "
-                        "dynamic cache (idx_keys + block selection) is untraceable "
-                        "by mx.compile and degenerates into loops; staying on the "
-                        "uncompiled scheduler path."
-                    )
-                args.kv_cache_quantization = "none"
-                args.kv_cache_quantization_explicit = False
-                args._m3_force_no_kv_cache_quantization = True
-                logger.info(
-                    "MiniMax-M3 AUTODETECTED (model_type=%s) -> auto-settings: "
-                    "paged_cache=%s, tq_kv=SKIP(native MSA), vl_route=%s, "
-                    "tool_parser=%s, reasoning_parser=%s, jit=%s, msa_per_step_sync=ON",
-                    _m3_mt or "minimaxm3",
-                    "OFF" if not getattr(args, "use_paged_cache", False) else "ON(!)",
-                    "ON" if _m3_os.environ.get("VMLX_M3_VL") else "off",
-                    getattr(args, "tool_call_parser", None) or "none",
-                    getattr(args, "reasoning_parser", None) or "auto/none",
-                    "OFF(forced)" if _m3_jit_forced_off else "off",
+                _apply_minimax_m3_runtime_policy(
+                    args,
+                    logger,
+                    model_type=_m3_mt or "minimax_m3_vl",
+                    has_vl=_m3_has_vl,
                 )
     except Exception:
         pass
@@ -648,6 +681,28 @@ def serve_command(args):
             )
         except Exception as _fo_e:
             logger.warning("Failed to install --model-family override: %s", _fo_e)
+
+    # HF repo ids do not have args.model/config.json locally at CLI parse time,
+    # but the registry can resolve their JANG stamp from the HF cache. Apply M3
+    # before the generic KV auto-mode block so direct `vmlx serve JANGQ-AI/...`
+    # launches do not briefly enable generic q4/TurboQuant policy for native MSA.
+    try:
+        from .model_config_registry import get_model_config_registry as _get_m3_registry
+
+        _m3_mc = _get_m3_registry().lookup(args.model)
+        if _m3_mc.family_name in {"minimax_m3", "minimax_m3_vl"}:
+            _m3_has_vl = (
+                bool(getattr(_m3_mc, "is_mllm", False))
+                or _m3_mc.family_name == "minimax_m3_vl"
+            )
+            _apply_minimax_m3_runtime_policy(
+                args,
+                logger,
+                model_type="minimax_m3_vl" if _m3_has_vl else "minimax_m3",
+                has_vl=_m3_has_vl,
+            )
+    except Exception as _m3_policy_e:
+        logger.debug("MiniMax-M3 registry pre-policy skipped: %s", _m3_policy_e)
 
     _apply_jangtq_mpp_nax_policy(args, logger)
 
@@ -900,6 +955,17 @@ def serve_command(args):
     try:
         from .model_config_registry import get_model_config_registry
         _mc = get_model_config_registry().lookup(args.model)
+        if _mc.family_name in {"minimax_m3", "minimax_m3_vl"}:
+            _m3_has_vl = (
+                bool(getattr(_mc, "is_mllm", False))
+                or _mc.family_name == "minimax_m3_vl"
+            )
+            _apply_minimax_m3_runtime_policy(
+                args,
+                logger,
+                model_type="minimax_m3_vl" if _m3_has_vl else "minimax_m3",
+                has_vl=_m3_has_vl,
+            )
         # DSV4-Flash auto-config. DSV4_LONG_CTX=1 is the only supported
         # runtime mode (tri-mode SWA+CSA/HCA). The native composite prefix
         # cache and materialized CSA/HCA pool codec are the default path;

@@ -589,6 +589,7 @@ class ModelConfigRegistry:
             is_zaya1_vl_family = base.family_name == "zaya1_vl"
             is_hy3_family = base.family_name == "hy_v3"
             is_minimax_family = base.family_name == "minimax"
+            is_minimax_m3_family = base.family_name in {"minimax_m3", "minimax_m3_vl"}
             is_mimo_v2_family = base.family_name == "mimo_v2"
             is_gemma4_unified_text_runtime = (
                 base.family_name == "gemma4"
@@ -657,6 +658,19 @@ class ModelConfigRegistry:
                 # accepts registered parser ids. Keep the family parser
                 # canonical here so source, packaged app, and CLI agree.
                 updates["reasoning_parser"] = "minimax_m2"
+            elif is_minimax_m3_family:
+                # MiniMax-M3 has its own native M3 reasoning/tool dialect and
+                # native MSA cache. Older JANG stamps may omit parser ids; keep
+                # direct CLI/HF-id launches aligned with the panel/runtime path.
+                updates["reasoning_parser"] = "minimax_m3"
+                updates["tool_parser"] = "minimax_m3"
+                updates["supports_native_tools"] = True
+                updates["supports_thinking"] = True
+                updates["think_in_template"] = False
+                updates["eos_tokens"] = ["[e~[", "]~b]", "]~!b["]
+                m3_hints = dict(getattr(base, "architecture_hints", None) or {})
+                m3_hints["default_enable_thinking"] = False
+                updates["architecture_hints"] = m3_hints
             elif is_mimo_v2_family:
                 # MiMo-V2.5 uses generic XML function calls. Current live proof
                 # shows advertised thinking can produce hidden-only output with
@@ -696,18 +710,20 @@ class ModelConfigRegistry:
                     or is_ling_family
                     or is_hy3_family
                     or is_minimax_family
+                    or is_minimax_m3_family
                     or is_mimo_v2_family
                 )
                 and base_supports_thinking is not False
             ):
                 updates["reasoning_parser"] = rp if rp != "none" else None
-            if tp is not None and not is_mimo_v2_family:
+            if tp is not None and not (is_mimo_v2_family or is_minimax_m3_family):
                 updates["tool_parser"] = tp if tp != "none" else None
             if isinstance(tin, bool) and not (
                 is_zaya_family
                 or is_zaya1_vl_family
                 or is_ling_family
                 or is_hy3_family
+                or is_minimax_m3_family
             ) and (
                 base_supports_thinking is not False or preserve_template_metadata_when_no_thinking
             ):

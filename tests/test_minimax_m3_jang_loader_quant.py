@@ -1,5 +1,8 @@
 """MiniMax-M3 JANG loader quantization contracts."""
 
+import os
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -57,7 +60,8 @@ def _tiny_m3_model():
     return _Model()
 
 
-def test_minimax_m3_switch_expert_rebuild_honors_forward_remapped_quantization():
+def test_minimax_m3_switch_expert_rebuild_honors_forward_remapped_quantization(monkeypatch):
+    monkeypatch.setenv("VMLX_M3_AFFINE2_SWITCH", "1")
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
     from vmlx_engine.models.minimax_m3.m3_affine2_switch import (
@@ -95,3 +99,96 @@ def test_minimax_m3_switch_expert_rebuild_honors_forward_remapped_quantization()
     x = mx.zeros((1, 1, 256), dtype=mx.bfloat16)
     indices = mx.array([[[0, 1, 2, 3]]], dtype=mx.uint32)
     assert can_use_affine2_switchglu(switch, x, indices)
+
+
+def test_minimax_m3_skips_generic_jang_norm_shift():
+    from vmlx_engine.utils.jang_loader import apply_jang_norm_shift
+
+    class _Norm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Mean < 0.5 intentionally trips the generic JANG norm-shift probe.
+            self.weight = mx.zeros((4,))
+
+    class _SelfAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_norm = _Norm()
+            self.k_norm = _Norm()
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = _Norm()
+            self.post_attention_layernorm = _Norm()
+            self.self_attn = _SelfAttn()
+
+    class _Inner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [_Layer()]
+            self.norm = _Norm()
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model_type = "minimax_m3_vl"
+            self.args = SimpleNamespace(model_type="minimax_m3_vl")
+            self.model = _Inner()
+
+    model = _Model()
+    before = float(mx.mean(model.model.layers[0].input_layernorm.weight))
+
+    patched = apply_jang_norm_shift(model)
+
+    after = float(mx.mean(model.model.layers[0].input_layernorm.weight))
+    assert patched == 0
+    assert before == 0.0
+    assert after == 0.0
+
+
+def test_cli_minimax_m3_policy_for_hf_id_disables_generic_cache(monkeypatch):
+    from vmlx_engine.cli import _apply_minimax_m3_runtime_policy
+
+    messages = []
+
+    class _Logger:
+        def info(self, msg, *args):
+            messages.append(msg % args if args else msg)
+
+        def warning(self, msg, *args):
+            messages.append(msg % args if args else msg)
+
+    args = SimpleNamespace(
+        is_mllm=True,
+        enable_jit=True,
+        use_paged_cache=True,
+        kv_cache_quantization="q4",
+        kv_cache_quantization_explicit=True,
+        tool_call_parser="minimax_m3",
+        reasoning_parser="minimax_m3",
+    )
+    monkeypatch.setenv("VMLX_FORCE_TQ_AUTO", "1")
+    monkeypatch.delenv("VMLX_DISABLE_TQ_KV", raising=False)
+    monkeypatch.delenv("VMLX_M3_VL", raising=False)
+
+    applied = _apply_minimax_m3_runtime_policy(
+        args,
+        _Logger(),
+        model_type="minimax_m3_vl",
+        has_vl=True,
+    )
+
+    assert applied is True
+    assert args.is_mllm is False
+    assert args.enable_jit is False
+    assert args.use_paged_cache is False
+    assert args.kv_cache_quantization == "none"
+    assert args.kv_cache_quantization_explicit is False
+    assert args._m3_force_no_kv_cache_quantization is True
+    assert args._minimax_m3_runtime_policy_applied is True
+    assert os.environ["VMLX_M3_VL"] == "1"
+    assert os.environ["VMLX_DISABLE_TQ_KV"] == "1"
+    assert "VMLX_FORCE_TQ_AUTO" not in os.environ
+    assert any("MiniMax-M3 AUTODETECTED" in msg for msg in messages)
+    assert any("disabling generic --use-paged-cache" in msg for msg in messages)
