@@ -14,6 +14,72 @@ Features:
 
 __version__ = "1.6.0"
 
+
+def _install_transformers_autotokenizer_string_register_shim() -> None:
+    """Allow mlx-lm 0.31.x to import with Transformers 5.x.
+
+    mlx-lm 0.31.3 registers its ``NewlineTokenizer`` with the legacy call
+    ``AutoTokenizer.register("NewlineTokenizer", fast_tokenizer_class=...)``.
+    Transformers 5.x still registers the tokenizer class name, but then treats
+    the first argument as a config *class* and crashes on ``str.__module__``.
+    Keep class-based registrations untouched and make legacy string-key
+    registrations class-name-only, matching the part Transformers 5 already did
+    before it crashed.
+    """
+
+    try:
+        from transformers.models.auto import tokenization_auto as _ta
+    except Exception:
+        return
+
+    auto_tokenizer = getattr(_ta, "AutoTokenizer", None)
+    if auto_tokenizer is None:
+        return
+    original = getattr(auto_tokenizer, "register", None)
+    if original is None or getattr(original, "_vmlx_string_config_shim", False):
+        return
+
+    registered_classes = getattr(_ta, "REGISTERED_TOKENIZER_CLASSES", None)
+    fast_aliases = getattr(_ta, "REGISTERED_FAST_ALIASES", None)
+
+    def _patched_register(
+        config_class,
+        tokenizer_class=None,
+        slow_tokenizer_class=None,
+        fast_tokenizer_class=None,
+        exist_ok=False,
+    ):
+        if isinstance(config_class, str):
+            selected = tokenizer_class
+            if selected is None:
+                selected = fast_tokenizer_class or slow_tokenizer_class
+            if selected is None:
+                raise ValueError("You need to pass a `tokenizer_class`")
+            if isinstance(registered_classes, dict):
+                for candidate in (slow_tokenizer_class, fast_tokenizer_class, selected):
+                    if candidate is not None:
+                        registered_classes[candidate.__name__] = candidate
+            if (
+                slow_tokenizer_class is not None
+                and fast_tokenizer_class is not None
+                and isinstance(fast_aliases, dict)
+            ):
+                fast_aliases[slow_tokenizer_class.__name__] = fast_tokenizer_class
+            return None
+        return original(
+            config_class,
+            tokenizer_class=tokenizer_class,
+            slow_tokenizer_class=slow_tokenizer_class,
+            fast_tokenizer_class=fast_tokenizer_class,
+            exist_ok=exist_ok,
+        )
+
+    _patched_register._vmlx_string_config_shim = True
+    auto_tokenizer.register = staticmethod(_patched_register)
+
+
+_install_transformers_autotokenizer_string_register_shim()
+
 # mlx_lm 0.31.x changed create_attention_mask() to require return_array and
 # window_size positional args.  mlx_vlm's qwen3_5/language.py calls
 # create_ssm_mask(h, cache) which calls cache.make_mask(N) without those args.
