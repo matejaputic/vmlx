@@ -2537,17 +2537,27 @@ class Scheduler:
             )
             logger.info(
                 "MiniMax-M3 MSA cache detected — using runtime-compatible "
-                "fp32 logits sampler (temp=%s, top_p=%s, top_k=%s); generic "
+                "fp32 logits sampler (temp=%s, top_p=%s, min_p=%s, top_k=%s); generic "
                 "MLX-LM logprob sampler bypassed for M3.",
                 sampling_params.temperature,
                 sampling_params.top_p,
+                sampling_params.min_p,
                 sampling_params.top_k,
             )
-            logger.info(
-                "MiniMax-M3 generated no-repeat ngram guard active: n=%s "
-                "(set VMLX_M3_NO_REPEAT_NGRAM=0 to disable)",
-                os.environ.get("VMLX_M3_NO_REPEAT_NGRAM") or "12",
-            )
+            m3_ngram = self._m3_no_repeat_ngram_size()
+            if m3_ngram >= 2:
+                logger.info(
+                    "MiniMax-M3 generated no-repeat ngram guard default active: n=%s "
+                    "for non-tool requests (set VMLX_M3_NO_REPEAT_NGRAM=0 to disable; "
+                    "tool requests disable it unless the env var is explicitly set)",
+                    m3_ngram,
+                )
+            else:
+                logger.info(
+                    "MiniMax-M3 generated no-repeat ngram guard default disabled "
+                    "(VMLX_M3_NO_REPEAT_NGRAM=%s)",
+                    os.environ.get("VMLX_M3_NO_REPEAT_NGRAM", "0"),
+                )
         else:
             sampler = make_sampler(
                 temp=sampling_params.temperature,
@@ -2716,6 +2726,65 @@ class Scheduler:
         return _wrapped
 
     @staticmethod
+    def _m3_no_repeat_ngram_size(request: Optional[Request] = None) -> int:
+        """Return MiniMax-M3 generated no-repeat ngram size for a request.
+
+        Values below 2 disable the guard. Invalid explicit values fall back to
+        the historical default of 12. Tool-bearing requests disable the guard by
+        default because it can corrupt repeated XML/tool/code structure; set
+        VMLX_M3_NO_REPEAT_NGRAM explicitly to opt back in for those requests.
+        """
+        raw = os.environ.get("VMLX_M3_NO_REPEAT_NGRAM")
+        if raw is None and request is not None and Scheduler._request_has_tools(request):
+            return 0
+        if raw is None:
+            raw = "12"
+        try:
+            return max(int(raw), 0)
+        except (TypeError, ValueError):
+            return 12
+
+    @staticmethod
+    def _request_has_tools(request: Request) -> bool:
+        """Best-effort detection that the rendered prompt included tool schemas."""
+        if getattr(request, "_vmlx_tools_present", False):
+            return True
+        for attr in ("_vmlx_template_tools", "_vmlx_effective_tools", "tools"):
+            if getattr(request, attr, None):
+                return True
+        tool_choice = getattr(request, "tool_choice", None)
+        if isinstance(tool_choice, dict):
+            return True
+        if isinstance(tool_choice, str) and tool_choice not in ("none", "auto", ""):
+            return True
+        return False
+
+    @staticmethod
+    def _request_tool_names_for_log(request: Request) -> str:
+        tools = (
+            getattr(request, "_vmlx_template_tools", None)
+            or getattr(request, "_vmlx_effective_tools", None)
+            or getattr(request, "tools", None)
+            or []
+        )
+        names: list[str] = []
+        try:
+            for tool in tools:
+                fn = tool.get("function") if isinstance(tool, dict) else None
+                name = None
+                if isinstance(fn, dict):
+                    name = fn.get("name")
+                elif isinstance(tool, dict):
+                    name = tool.get("name")
+                if isinstance(name, str) and name:
+                    names.append(name)
+        except Exception:
+            return "<unavailable>"
+        if not names:
+            return "<unknown>"
+        return ",".join(names[:12]) + (",…" if len(names) > 12 else "")
+
+    @staticmethod
     def _make_no_repeat_ngram_logits_processor(
         ngram_size: int,
     ) -> Callable[[Any, Any], Any]:
@@ -2786,12 +2855,34 @@ class Scheduler:
             )
 
         if getattr(self, "_uses_m3_msa_cache", False):
-            try:
-                m3_ngram = int(os.environ.get("VMLX_M3_NO_REPEAT_NGRAM", "12") or 0)
-            except ValueError:
-                m3_ngram = 12
+            m3_tools = self._request_has_tools(request)
+            m3_ngram = self._m3_no_repeat_ngram_size(request)
+            env_set = "VMLX_M3_NO_REPEAT_NGRAM" in os.environ
             if m3_ngram >= 2:
                 processors.append(self._make_no_repeat_ngram_logits_processor(m3_ngram))
+                logger.info(
+                    "MiniMax-M3 decode policy: request_id=%s tools=%s tool_names=%s "
+                    "no_repeat_ngram=active n=%s env_explicit=%s prompt_tokens=%s generated_tokens=%s",
+                    getattr(request, "request_id", "<unknown>"),
+                    m3_tools,
+                    self._request_tool_names_for_log(request) if m3_tools else "-",
+                    m3_ngram,
+                    env_set,
+                    len(tokens_to_process),
+                    len(getattr(request, "output_token_ids", []) or []),
+                )
+            else:
+                logger.info(
+                    "MiniMax-M3 decode policy: request_id=%s tools=%s tool_names=%s "
+                    "no_repeat_ngram=disabled reason=%s env_explicit=%s prompt_tokens=%s generated_tokens=%s",
+                    getattr(request, "request_id", "<unknown>"),
+                    m3_tools,
+                    self._request_tool_names_for_log(request) if m3_tools else "-",
+                    "tool_request_default" if (m3_tools and not env_set) else "configured_off",
+                    env_set,
+                    len(tokens_to_process),
+                    len(getattr(request, "output_token_ids", []) or []),
+                )
 
         if not processors:
             return None
@@ -6580,61 +6671,36 @@ class Scheduler:
                                     # hit-derived extension as a new longer
                                     # prefix drifted from a clean full-prefill
                                     # state in live multi-turn tests: the next
-                                    # exact hit answered an earlier turn. Rebuild
-                                    # the N-1 store payload from a clean
-                                    # prompt-only prefill instead.
-                                    m3_prompt_tokens = list(
-                                        request.prompt_token_ids
-                                    )
-                                    _gpl_m3 = (
-                                        getattr(request, "_gen_prompt_len", 0)
-                                        or 0
-                                    )
-                                    if 0 < _gpl_m3 < len(m3_prompt_tokens):
-                                        m3_prompt_tokens = m3_prompt_tokens[
-                                            :-_gpl_m3
-                                        ]
-                                    m3_key_tokens = (
-                                        m3_prompt_tokens[:-1]
-                                        if len(m3_prompt_tokens) > 1
-                                        else []
-                                    )
-                                    if (
-                                        int(
-                                            getattr(request, "cached_tokens", 0)
-                                            or 0
-                                        )
-                                        > 0
-                                        and m3_key_tokens
-                                    ):
+                                    # exact hit answered an earlier turn.
+                                    #
+                                    # Previously we repaired this by doing a
+                                    # synchronous clean prompt-boundary re-prefill
+                                    # after generation on cache-hit requests.
+                                    # That is correct but sits on the streaming
+                                    # critical path: Scheduler.step() does not
+                                    # return the final RequestOutput until cache
+                                    # cleanup/store finishes, so clients block for
+                                    # seconds after the last token while M3 redoes
+                                    # prefill and writes hundreds of MB to L2.
+                                    #
+                                    # Match the DSV4 policy: when a request already
+                                    # came from a prefix-cache hit, keep the
+                                    # existing terminal cache entry and let future
+                                    # requests replay the cheap tail instead of
+                                    # synchronously donating a longer prefix.
+                                    if int(getattr(request, "cached_tokens", 0) or 0) > 0:
                                         logger.info(
-                                            "MiniMax-M3 prefix cache store using "
-                                            "clean prompt-boundary re-prefill "
-                                            "(%d cache-key tokens from %d "
-                                            "prompt tokens) after cache-hit "
-                                            "tail replay.",
-                                            len(m3_key_tokens),
-                                            len(m3_prompt_tokens),
+                                            "MiniMax-M3 prefix cache store skipped "
+                                            "for cache-hit request %s "
+                                            "(cached_tokens=%s, prompt_len=%s): "
+                                            "avoiding synchronous clean "
+                                            "prompt-boundary re-prefill.",
+                                            request.request_id,
+                                            getattr(request, "cached_tokens", 0),
+                                            len(request.prompt_token_ids),
                                         )
-                                        clean_cache = (
-                                            self._prefill_for_prompt_only_cache(
-                                                m3_key_tokens
-                                            )
-                                        )
-                                        if clean_cache is not None:
-                                            request._extracted_cache = clean_cache
-                                            request._extracted_cache_key_tokens = list(
-                                                m3_key_tokens
-                                            )
-                                            request._extracted_cache_from_prompt_snapshot = True
-                                        else:
-                                            logger.warning(
-                                                "Cannot produce MiniMax-M3 "
-                                                "prompt-only object cache for "
-                                                "%s, skipping prefix cache store",
-                                                request_id,
-                                            )
-                                            request._extracted_cache = None
+                                        request._extracted_cache = None
+                                        request._m3_cache_hit_store_skipped = True
                                     else:
                                         request._extracted_cache = (
                                             snapshot_cache

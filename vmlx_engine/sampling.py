@@ -71,6 +71,7 @@ def make_minimax_m3_sampler(
 
     temp_f = float(temp or 0.0)
     top_p_f = float(top_p if top_p is not None else 1.0)
+    min_p_f = float(min_p or 0.0)
     top_k_i = int(top_k or 0)
 
     def _sample(logits: mx.array) -> mx.array:
@@ -89,6 +90,11 @@ def make_minimax_m3_sampler(
             top_indices = mx.take_along_axis(top_indices, order, axis=-1)
         else:
             top_indices = None
+
+        if min_p_f > 0.0:
+            probs = mx.softmax(logits, axis=-1)
+            threshold = mx.max(probs, axis=-1, keepdims=True) * min_p_f
+            logits = mx.where(probs >= threshold, logits, -float("inf"))
 
         if top_p_f > 0.0 and top_p_f < 1.0:
             probs = mx.softmax(logits, axis=-1)
@@ -113,7 +119,6 @@ def make_minimax_m3_sampler(
 
     wrapper = _SamplerWrapper(_sample, accepts_logits=True)
     wrapper._vmlx_sampler_kind = "minimax_m3_runtime"
-    wrapper._vmlx_ignores_min_p = bool(float(min_p or 0.0))
     return wrapper
 
 

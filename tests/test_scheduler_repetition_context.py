@@ -51,6 +51,20 @@ def test_no_repeat_ngram_processor_masks_token_that_would_repeat_ngram():
     assert float(out[0, 98].item()) == 0.0
 
 
+def test_minimax_m3_no_repeat_env_parsing(monkeypatch):
+    monkeypatch.delenv("VMLX_M3_NO_REPEAT_NGRAM", raising=False)
+    assert Scheduler._m3_no_repeat_ngram_size() == 12
+
+    monkeypatch.setenv("VMLX_M3_NO_REPEAT_NGRAM", "0")
+    assert Scheduler._m3_no_repeat_ngram_size() == 0
+
+    monkeypatch.setenv("VMLX_M3_NO_REPEAT_NGRAM", "1")
+    assert Scheduler._m3_no_repeat_ngram_size() == 1
+
+    monkeypatch.setenv("VMLX_M3_NO_REPEAT_NGRAM", "bad")
+    assert Scheduler._m3_no_repeat_ngram_size() == 12
+
+
 def test_minimax_m3_requests_get_generated_no_repeat_guard(monkeypatch):
     sched = object.__new__(Scheduler)
     sched._long_repetition_context = False
