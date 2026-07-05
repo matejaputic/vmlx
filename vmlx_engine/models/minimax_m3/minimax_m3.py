@@ -150,13 +150,20 @@ class Indexer(nn.Module):
         idx_k = self.index_k_norm(self.index_k_proj(x).reshape(B, Sq, 1, self.d)).transpose(0, 2, 1, 3)
         idx_q = self.rope(idx_q, offset=offset)
         idx_k = self.rope(idx_k, offset=offset)
-        if cache is not None and isinstance(cache, MiniMaxM3SparseCache):
+        if cache is not None and hasattr(cache, "update_index"):
             idx_k = cache.update_index(idx_k)            # [B,1,Sk,d]
         Sk = idx_k.shape[2]
         # scores [B, nh, Sq, Sk] in fp32
         scores = (idx_q.astype(mx.float32) @ idx_k.astype(mx.float32).transpose(0, 1, 3, 2))
-        q_pos = mx.arange(offset, offset + Sq).reshape(1, 1, Sq, 1)
-        k_pos = mx.arange(Sk).reshape(1, 1, 1, Sk)
+        left_padding = getattr(cache, "left_padding", None) if cache is not None else None
+        if hasattr(offset, "shape"):
+            q_pos = offset.reshape(B, 1, 1, 1) + mx.arange(Sq).reshape(1, 1, Sq, 1)
+            k_pos = mx.arange(Sk).reshape(1, 1, 1, Sk)
+            if left_padding is not None:
+                k_pos = k_pos - left_padding.reshape(B, 1, 1, 1)
+        else:
+            q_pos = mx.arange(offset, offset + Sq).reshape(1, 1, Sq, 1)
+            k_pos = mx.arange(Sk).reshape(1, 1, 1, Sk)
         scores = mx.where(k_pos > q_pos, -mx.inf, scores)
         # pad Sk to a block multiple, max-pool per block, max over heads
         n_blocks = (Sk + self.block - 1) // self.block
@@ -167,11 +174,10 @@ class Indexer(nn.Module):
         scores = scores.reshape(B, self.nh, Sq, n_blocks, self.block)
         block_scores = scores.max(axis=-1).max(axis=1)            # [B, Sq, n_blocks]
         # force the local block(s) of each query to always win
-        q_block = ((q_pos.reshape(1, Sq) ) // self.block)         # [1, Sq]
+        q_block = (q_pos.reshape(B, Sq) // self.block)            # [B, Sq]
         if self.local > 0:
             loc = mx.arange(self.local).reshape(1, 1, self.local)
-            local_idx = mx.maximum(q_block.reshape(1, Sq, 1) - loc, 0)  # [1,Sq,local]
-            local_idx = mx.broadcast_to(local_idx, (B, Sq, self.local))
+            local_idx = mx.maximum(q_block.reshape(B, Sq, 1) - loc, 0)  # [B,Sq,local]
             block_scores = mx.put_along_axis(
                 block_scores, local_idx, mx.array(mx.inf, dtype=block_scores.dtype), axis=-1)
         keep = min(self.topk, n_blocks)

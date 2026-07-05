@@ -670,6 +670,8 @@ def patch_mlx_lm_for_mamba():
                 cache = caches[0][i]
                 for source in caches[1:]:
                     cache.extend(source[i])
+            elif type(layer_cache).__name__ == "MiniMaxM3SparseCache":
+                cache = type(layer_cache).merge([c[i] for c in caches])
             elif _is_kv_like(layer_cache):
                 # TurboQuantKVCache after compress() has keys=None —
                 # BatchKVCache.merge needs actual tensors. Convert TQ

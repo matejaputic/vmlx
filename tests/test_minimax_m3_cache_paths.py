@@ -730,6 +730,34 @@ def test_minimax_m3_reasoning_on_off_auto_map_to_template_modes(monkeypatch):
         assert "enable_thinking" not in ct_kwargs
 
 
+def test_minimax_m3_auto_defaults_to_thinking_disabled(monkeypatch):
+    import vmlx_engine.model_config_registry as registry
+    import vmlx_engine.server as server
+
+    class _Registry:
+        def lookup(self, _model_key):
+            return SimpleNamespace(
+                family_name="minimax_m3",
+                model_type="minimax_m3_vl",
+                supports_thinking=True,
+                architecture_hints={"default_enable_thinking": False},
+            )
+
+    monkeypatch.setattr(registry, "get_model_config_registry", lambda: _Registry())
+    monkeypatch.setattr(server, "_default_enable_thinking", None)
+
+    assert (
+        server._resolve_enable_thinking(
+            request_value=None,
+            ct_kwargs={},
+            tools_present=False,
+            model_key="MiniMax-M3-test",
+            auto_detect=True,
+        )
+        is False
+    )
+
+
 def test_minimax_m3_vl_preprocess_maps_reasoning_to_thinking_mode(monkeypatch):
     import numpy as np
 
