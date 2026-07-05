@@ -1,3 +1,7 @@
+from types import SimpleNamespace
+
+import mlx.core as mx
+
 from vmlx_engine.scheduler import Scheduler
 
 
@@ -34,3 +38,45 @@ def test_generated_only_logits_processor_preserves_one_token_when_skip_is_too_la
     wrapped([1, 2, 3], "logits")
 
     assert seen == [[3]]
+
+
+def test_no_repeat_ngram_processor_masks_token_that_would_repeat_ngram():
+    processor = Scheduler._make_no_repeat_ngram_logits_processor(4)
+    logits = mx.zeros((1, 128))
+
+    out = processor([10, 11, 12, 99, 10, 11, 12], logits)
+    mx.eval(out)
+
+    assert float(out[0, 99].item()) == float("-inf")
+    assert float(out[0, 98].item()) == 0.0
+
+
+def test_minimax_m3_requests_get_generated_no_repeat_guard(monkeypatch):
+    sched = object.__new__(Scheduler)
+    sched._long_repetition_context = False
+    sched._uses_m3_msa_cache = True
+    monkeypatch.setenv("VMLX_M3_NO_REPEAT_NGRAM", "7")
+    request = SimpleNamespace(
+        sampling_params=SimpleNamespace(repetition_penalty=1.0)
+    )
+
+    processors = Scheduler._request_logits_processors(sched, request, [1, 2, 3, 4])
+
+    assert processors is not None
+    assert any(
+        getattr(processor, "_vmlx_kind", None) == "no_repeat_ngram"
+        and getattr(processor, "_vmlx_ngram_size", None) == 7
+        for processor in processors
+    )
+
+
+def test_minimax_m3_no_repeat_guard_can_be_disabled(monkeypatch):
+    sched = object.__new__(Scheduler)
+    sched._long_repetition_context = False
+    sched._uses_m3_msa_cache = True
+    monkeypatch.setenv("VMLX_M3_NO_REPEAT_NGRAM", "0")
+    request = SimpleNamespace(
+        sampling_params=SimpleNamespace(repetition_penalty=1.0)
+    )
+
+    assert Scheduler._request_logits_processors(sched, request, [1, 2, 3, 4]) is None

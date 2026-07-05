@@ -326,6 +326,9 @@ class EngineCore:
         bypass_prefix_cache: bool = False,
         encode_add_special_tokens: Optional[bool] = None,
         max_prompt_tokens: Optional[int] = None,
+        vmlx_tools_present: bool = False,
+        vmlx_template_tools: Optional[List[dict]] = None,
+        vmlx_tool_choice: Optional[Any] = None,
         pixel_values: Optional[Any] = None,
         image_grid_thw: Optional[Any] = None,
         prompt_token_ids: Optional[List[int]] = None,
@@ -416,6 +419,29 @@ class EngineCore:
 
         if max_prompt_tokens is not None and int(max_prompt_tokens) > 0:
             request._max_prompt_tokens = int(max_prompt_tokens)
+
+        # Tool-call metadata for request-scoped decoding policy. The public
+        # API request is parsed and templated above this layer; carrying only
+        # these compact flags/schemas lets the scheduler correlate logs and
+        # disable MiniMax-M3's generated no-repeat guard for tool turns without
+        # re-inspecting the rendered prompt.
+        if vmlx_tools_present or vmlx_template_tools:
+            request._vmlx_tools_present = True
+        if vmlx_template_tools:
+            request._vmlx_template_tools = list(vmlx_template_tools)
+            request._vmlx_effective_tools = list(vmlx_template_tools)
+        if vmlx_tool_choice is not None:
+            request.tool_choice = vmlx_tool_choice
+        if vmlx_tools_present or vmlx_template_tools or vmlx_tool_choice is not None:
+            logger.info(
+                "Request tool metadata: request_id=%s tools_present=%s tool_names=%s "
+                "tool_choice=%s prompt_type=%s",
+                request_id,
+                bool(vmlx_tools_present or vmlx_template_tools),
+                Scheduler._request_tool_names_for_log(request),
+                vmlx_tool_choice,
+                type(prompt).__name__,
+            )
 
         # Setup output collector with stream_interval from config
         self._output_collectors[request_id] = RequestOutputCollector(aggregate=True)

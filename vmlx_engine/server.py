@@ -1719,7 +1719,12 @@ def _log_resolved_sampling_kwargs(route: str, model_name: str, kwargs: dict) -> 
     if isinstance(ct_kwargs, dict) and ct_kwargs:
         sample["chat_template_kwargs"] = {
             key: ct_kwargs[key]
-            for key in ("reasoning_effort", "thinking_budget", "enable_thinking")
+            for key in (
+                "reasoning_effort",
+                "thinking_budget",
+                "enable_thinking",
+                "thinking_mode",
+            )
             if key in ct_kwargs
         }
     logger.info(
@@ -15416,10 +15421,26 @@ async def stream_chat_completion(
 
                 if delta_msg is None:
                     # Skip this chunk (e.g., <think> token itself)
-                    if suppress_reasoning:
-                        logger.debug(
-                            f"[reasoning-debug] parser returned None for delta={repr(delta_text[:50])}, suppress={suppress_reasoning}, think_in_prompt={effective_think_in_template}"
-                        )
+                    if not output.finished:
+                        if suppress_reasoning:
+                            logger.debug(
+                                f"[reasoning-debug] parser returned None for delta={repr(delta_text[:50])}, suppress={suppress_reasoning}, think_in_prompt={effective_think_in_template}"
+                            )
+                        continue
+                    finish_chunk = ChatCompletionChunk(
+                        id=response_id,
+                        created=_created_ts,
+                        model=request.model,
+                        choices=[
+                            ChatCompletionChunkChoice(
+                                delta=ChatCompletionChunkDelta(),
+                                logprobs=chunk_logprobs,
+                                finish_reason=output.finish_reason,
+                            )
+                        ],
+                        usage=get_usage(output) if include_usage else None,
+                    )
+                    yield f"data: {_dump_sse_json(finish_chunk)}\n\n"
                     continue
 
                 # Post-parse cleaning for streaming deltas — strip any
@@ -15775,9 +15796,31 @@ async def stream_chat_completion(
                 )
                 yield f"data: {_dump_sse_json(chunk)}\n\n"
             else:
-                # Reasoning parser is active but delta_text is empty/None
-                # (progress-only engine chunk). Skip — don't emit empty delta.
-                continue
+                # Reasoning parser is active but delta_text is empty/None.
+                # Normally this is a progress-only engine chunk — skip it so
+                # we don't emit empty deltas. BUT when the output is finished
+                # (the common case: the model emitted a stop/EOS token that
+                # decodes to no visible text), we must emit a terminal chunk
+                # carrying finish_reason. Without it, strict OpenAI clients
+                # see a stream that ends without finish_reason, and because
+                # content_was_emitted is already True, no post-stream fallback
+                # finish chunk fires either.
+                if not output.finished:
+                    continue
+                finish_chunk = ChatCompletionChunk(
+                    id=response_id,
+                    created=_created_ts,
+                    model=request.model,
+                    choices=[
+                        ChatCompletionChunkChoice(
+                            delta=ChatCompletionChunkDelta(),
+                            logprobs=chunk_logprobs,
+                            finish_reason=output.finish_reason,
+                        )
+                    ],
+                    usage=get_usage(output) if include_usage else None,
+                )
+                yield f"data: {_dump_sse_json(finish_chunk)}\n\n"
 
     except PromptTooLongError as e:
         if hasattr(engine, "abort_request"):

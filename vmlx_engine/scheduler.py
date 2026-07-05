@@ -2543,6 +2543,11 @@ class Scheduler:
                 sampling_params.top_p,
                 sampling_params.top_k,
             )
+            logger.info(
+                "MiniMax-M3 generated no-repeat ngram guard active: n=%s "
+                "(set VMLX_M3_NO_REPEAT_NGRAM=0 to disable)",
+                os.environ.get("VMLX_M3_NO_REPEAT_NGRAM") or "12",
+            )
         else:
             sampler = make_sampler(
                 temp=sampling_params.temperature,
@@ -2710,6 +2715,56 @@ class Scheduler:
 
         return _wrapped
 
+    @staticmethod
+    def _make_no_repeat_ngram_logits_processor(
+        ngram_size: int,
+    ) -> Callable[[Any, Any], Any]:
+        """Mask tokens that would continue a repeated generated n-gram.
+
+        This is the standard no-repeat-ngram rule, scoped by callers to models
+        that have proven no-EOS visible paragraph loops. It operates on the
+        generated-only token context after `_wrap_generated_only_logits_processor`
+        trims prefill tokens, so prompt literals/code identifiers remain usable.
+        """
+
+        n = max(int(ngram_size or 0), 0)
+
+        def _as_token_list(tokens: Any) -> list[int]:
+            try:
+                return [int(t) for t in tokens]
+            except TypeError:
+                pass
+            try:
+                return [int(t) for t in tokens.tolist()]
+            except Exception:
+                return []
+
+        def _processor(tokens: Any, logits: Any) -> Any:
+            if n < 2:
+                return logits
+            token_list = _as_token_list(tokens)
+            if len(token_list) < n - 1:
+                return logits
+            prefix = tuple(token_list[-(n - 1) :])
+            banned: set[int] = set()
+            # Exclude the current suffix itself by stopping at len-n+1.
+            for i in range(0, max(0, len(token_list) - n + 1)):
+                if tuple(token_list[i : i + n - 1]) == prefix:
+                    banned.add(int(token_list[i + n - 1]))
+            if not banned:
+                return logits
+            import mlx.core as mx
+
+            indices = mx.array(sorted(banned))
+            return logits.at[:, indices].add(-float("inf"))
+
+        try:
+            setattr(_processor, "_vmlx_kind", "no_repeat_ngram")
+            setattr(_processor, "_vmlx_ngram_size", n)
+        except Exception:
+            pass
+        return _processor
+
     def _request_logits_processors(
         self,
         request: Request,
@@ -2717,22 +2772,41 @@ class Scheduler:
     ) -> Optional[List[Callable[[Any, Any], Any]]]:
         """Build BatchGenerator processors with generate_step-compatible context."""
 
+        processors: list[Callable[[Any, Any], Any]] = []
         rep = request.sampling_params.repetition_penalty
-        if not rep or rep == 1.0:
+        if rep and rep != 1.0:
+            from mlx_lm.sample_utils import make_logits_processors
+
+            rep_context_size = 512 if self._long_repetition_context else 20
+            processors.extend(
+                make_logits_processors(
+                    repetition_penalty=rep,
+                    repetition_context_size=rep_context_size,
+                )
+            )
+
+        if getattr(self, "_uses_m3_msa_cache", False):
+            try:
+                m3_ngram = int(os.environ.get("VMLX_M3_NO_REPEAT_NGRAM", "12") or 0)
+            except ValueError:
+                m3_ngram = 12
+            if m3_ngram >= 2:
+                processors.append(self._make_no_repeat_ngram_logits_processor(m3_ngram))
+
+        if not processors:
             return None
 
-        from mlx_lm.sample_utils import make_logits_processors
-
-        rep_context_size = 512 if self._long_repetition_context else 20
-        processors = make_logits_processors(
-            repetition_penalty=rep,
-            repetition_context_size=rep_context_size,
-        )
         skip_prefix_tokens = max(len(tokens_to_process) - 1, 0)
-        return [
-            self._wrap_generated_only_logits_processor(p, skip_prefix_tokens)
-            for p in processors
-        ]
+        wrapped: list[Callable[[Any, Any], Any]] = []
+        for processor in processors:
+            w = self._wrap_generated_only_logits_processor(processor, skip_prefix_tokens)
+            try:
+                setattr(w, "_vmlx_kind", getattr(processor, "_vmlx_kind", None))
+                setattr(w, "_vmlx_ngram_size", getattr(processor, "_vmlx_ngram_size", None))
+            except Exception:
+                pass
+            wrapped.append(w)
+        return wrapped
 
     def _ensure_batch_generator(self, sampling_params: SamplingParams) -> bool:
         """Ensure BatchGenerator exists with compatible settings."""

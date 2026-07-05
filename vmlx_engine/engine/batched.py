@@ -1725,6 +1725,9 @@ class BatchedEngine(BaseEngine):
             bypass_prefix_cache=bypass_prefix_cache,
             encode_add_special_tokens=encode_add_special_tokens,
             max_prompt_tokens=max_prompt_tokens,
+            vmlx_tools_present=bool(kwargs.get("_vmlx_tools_present")),
+            vmlx_template_tools=kwargs.get("_vmlx_template_tools"),
+            vmlx_tool_choice=kwargs.get("tool_choice"),
             **_m3vl_extra,
         )
 
@@ -1864,6 +1867,9 @@ class BatchedEngine(BaseEngine):
             bypass_prefix_cache=bypass_prefix_cache,
             encode_add_special_tokens=encode_add_special_tokens,
             max_prompt_tokens=max_prompt_tokens,
+            vmlx_tools_present=bool(kwargs.get("_vmlx_tools_present")),
+            vmlx_template_tools=kwargs.get("_vmlx_template_tools"),
+            vmlx_tool_choice=kwargs.get("tool_choice"),
             **_m3vl_extra,
         )
 
