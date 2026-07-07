@@ -6542,61 +6542,31 @@ class Scheduler:
                                     # hit-derived extension as a new longer
                                     # prefix drifted from a clean full-prefill
                                     # state in live multi-turn tests: the next
-                                    # exact hit answered an earlier turn. Rebuild
-                                    # the N-1 store payload from a clean
-                                    # prompt-only prefill instead.
-                                    m3_prompt_tokens = list(
-                                        request.prompt_token_ids
-                                    )
-                                    _gpl_m3 = (
-                                        getattr(request, "_gen_prompt_len", 0)
-                                        or 0
-                                    )
-                                    if 0 < _gpl_m3 < len(m3_prompt_tokens):
-                                        m3_prompt_tokens = m3_prompt_tokens[
-                                            :-_gpl_m3
-                                        ]
-                                    m3_key_tokens = (
-                                        m3_prompt_tokens[:-1]
-                                        if len(m3_prompt_tokens) > 1
-                                        else []
-                                    )
+                                    # exact hit answered an earlier turn. Do not
+                                    # rebuild that clean longer prefix
+                                    # synchronously on cache hits; keep the
+                                    # existing shorter prefix and let response
+                                    # close promptly.
                                     if (
                                         int(
                                             getattr(request, "cached_tokens", 0)
                                             or 0
                                         )
                                         > 0
-                                        and m3_key_tokens
                                     ):
                                         logger.info(
-                                            "MiniMax-M3 prefix cache store using "
-                                            "clean prompt-boundary re-prefill "
-                                            "(%d cache-key tokens from %d "
-                                            "prompt tokens) after cache-hit "
-                                            "tail replay.",
-                                            len(m3_key_tokens),
-                                            len(m3_prompt_tokens),
+                                            "MiniMax-M3 prefix cache store skipped "
+                                            "for cache-hit request %s "
+                                            "(cached_tokens=%s, prompt_len=%s): "
+                                            "avoiding synchronous clean "
+                                            "prompt-boundary re-prefill before "
+                                            "response close.",
+                                            request.request_id,
+                                            getattr(request, "cached_tokens", 0),
+                                            len(request.prompt_token_ids or []),
                                         )
-                                        clean_cache = (
-                                            self._prefill_for_prompt_only_cache(
-                                                m3_key_tokens
-                                            )
-                                        )
-                                        if clean_cache is not None:
-                                            request._extracted_cache = clean_cache
-                                            request._extracted_cache_key_tokens = list(
-                                                m3_key_tokens
-                                            )
-                                            request._extracted_cache_from_prompt_snapshot = True
-                                        else:
-                                            logger.warning(
-                                                "Cannot produce MiniMax-M3 "
-                                                "prompt-only object cache for "
-                                                "%s, skipping prefix cache store",
-                                                request_id,
-                                            )
-                                            request._extracted_cache = None
+                                        request._extracted_cache = None
+                                        request._m3_cache_hit_store_skipped = True
                                     else:
                                         request._extracted_cache = (
                                             snapshot_cache
