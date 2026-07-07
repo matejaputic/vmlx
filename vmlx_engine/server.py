@@ -15249,12 +15249,6 @@ async def stream_chat_completion(
     tool_call_buffering = False  # Are we currently buffering for tool calls?
     tool_call_buffering_notified = False  # Have we sent the buffering signal?
     tool_calls_emitted = False  # Were actual tool calls parsed and emitted?
-    # #219 follow-up: the START tool_calls delta emitted at first buffer tick
-    # generates its own random id. Cache it here so the final tool_calls data
-    # delta reuses the same id — per OpenAI SDK spec, all streaming deltas for
-    # the same tool_call MUST share the same id, otherwise SDK clients treat
-    # them as two separate tool_calls and fail to reconcile the arguments.
-    _stream_tool_call_start_id: str | None = None
     _suppress_tools = getattr(request, "tool_choice", None) == "none"
     # Auto-enable tool call detection when client sends tools in request (#46),
     # even if server wasn't started with --enable-auto-tool-choice
@@ -15555,42 +15549,15 @@ async def stream_chat_completion(
                             tool_call_buffering = True
 
                 if tool_call_buffering:
-                    # #219: On the FIRST buffering tick emit a proper OpenAI
-                    # streaming tool_calls START delta so strict clients
-                    # (OpenCode, AI SDK) see tool-call activity immediately
-                    # instead of an opaque sequence of empty deltas. Then keep
-                    # the connection alive with spec-clean empty deltas (no
-                    # vMLX-only `tool_call_generating` field on the wire).
+                    # Buffer possible tool-call markup without emitting a
+                    # placeholder tool_calls delta. OpenAI-compatible clients
+                    # treat any delta.tool_calls[] object as executable, even
+                    # when the function name is empty; only emit tool_calls
+                    # after the parser extracts a valid function call below.
                     if not tool_call_buffering_notified:
                         tool_call_buffering_notified = True
-                        if _stream_tool_call_start_id is None:
-                            _stream_tool_call_start_id = generate_tool_id()
-                        start_chunk = {
-                            "id": response_id,
-                            "object": "chat.completion.chunk",
-                            "created": _created_ts,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": _stream_tool_call_start_id,
-                                                "type": "function",
-                                                "function": {"name": "", "arguments": ""},
-                                            }
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {json.dumps(start_chunk, ensure_ascii=True)}\n\n"
-                    # Subsequent ticks: spec-clean empty delta (carries usage
-                    # if include_usage). No `tool_call_generating` field.
+                    # Spec-clean empty delta (carries usage if include_usage).
+                    # No `tool_call_generating` field and no empty tool_calls.
                     buf_chunk = ChatCompletionChunk(
                         id=response_id,
                         created=_created_ts,
@@ -15738,37 +15705,11 @@ async def stream_chat_completion(
                     )
 
                 if tool_call_buffering:
-                    # #219: same fix as the reasoning-parser branch — emit a
-                    # proper OpenAI streaming tool_calls START delta on the
-                    # first buffering tick + keep subsequent chunks spec-clean.
+                    # Buffer possible tool-call markup without emitting a
+                    # placeholder tool_calls delta. Only final parsed calls may
+                    # appear in delta.tool_calls.
                     if not tool_call_buffering_notified:
                         tool_call_buffering_notified = True
-                        if _stream_tool_call_start_id is None:
-                            _stream_tool_call_start_id = generate_tool_id()
-                        start_chunk = {
-                            "id": response_id,
-                            "object": "chat.completion.chunk",
-                            "created": _created_ts,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": _stream_tool_call_start_id,
-                                                "type": "function",
-                                                "function": {"name": "", "arguments": ""},
-                                            }
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {json.dumps(start_chunk, ensure_ascii=True)}\n\n"
                     buf_chunk = ChatCompletionChunk(
                         id=response_id,
                         created=_created_ts,
@@ -15957,6 +15898,25 @@ async def stream_chat_completion(
             parse_text or accumulated_text, request
         )
         if tool_calls:
+            valid_tool_calls = []
+            for tc in tool_calls:
+                function = getattr(tc, "function", None)
+                name = getattr(function, "name", None)
+                if not isinstance(name, str) or not name.strip():
+                    logger.warning(
+                        "Dropping parsed tool call with empty function name: %r", tc
+                    )
+                    continue
+                if getattr(function, "arguments", None) is None:
+                    function.arguments = "{}"
+                valid_tool_calls.append(tc)
+
+            if not valid_tool_calls:
+                tool_calls = None
+            else:
+                tool_calls = valid_tool_calls
+
+        if tool_calls:
             # Emit any remaining content text before the tool calls,
             # but ONLY the portion that wasn't already streamed.
             # streamed_content tracks what was ACTUALLY yielded to the client
@@ -15997,16 +15957,10 @@ async def stream_chat_completion(
             # Chunk 2: empty delta with finish_reason="tool_calls"
             # This split is required for CLI clients (Claude Code, OpenCode, etc.)
             #
-            # #219 follow-up: if a START tool_calls delta was already emitted
-            # (empty name/arguments) with a specific id, the FIRST tool_call
-            # here MUST reuse that same id — OpenAI SDKs match START + arg
-            # deltas by id, and a mismatch causes them to treat the arg delta
-            # as a NEW tool_call (which fails because there's no matching START).
-            # Subsequent tool_calls (multi-call turns) keep their parser ids.
             tc_deltas = [
                 {
                     "index": i,
-                    "id": _stream_tool_call_start_id if (i == 0 and _stream_tool_call_start_id is not None) else tc.id,
+                    "id": tc.id,
                     "type": "function",
                     "function": {
                         "name": tc.function.name,
@@ -16080,9 +16034,13 @@ async def stream_chat_completion(
             # instead of accumulated_text (which includes reasoning and would leak it).
             already_sent = streamed_content.strip()
             full = (
-                accumulated_content.strip()
-                if request_parser
-                else accumulated_text.strip()
+                cleaned_text.strip()
+                if cleaned_text and cleaned_text.strip()
+                else (
+                    accumulated_content.strip()
+                    if request_parser
+                    else accumulated_text.strip()
+                )
             )
             if already_sent and full.startswith(already_sent):
                 remainder = full[len(already_sent) :].strip()
